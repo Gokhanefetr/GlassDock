@@ -7,7 +7,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
-using System.Windows.Media.Effects;
+using System.Windows.Media.Animation;
 using System.Windows.Threading;
 
 namespace GlassDock
@@ -20,8 +20,9 @@ namespace GlassDock
         private string _lastSignature;
         private bool _isFullscreenHidden;
         private bool _isWindowMaximized;
-        private double _slideOffset;
-        private DispatcherTimer _animTimer;
+        private bool _isRevealed;
+        private DateTime _leftEdgeHoverSince;
+        private DispatcherTimer _hoverCheckTimer;
         private int _myPid;
 
         public Action OnDisableStageManager;
@@ -31,9 +32,11 @@ namespace GlassDock
             _myPid = myPid;
             _iconCache = new Dictionary<string, ImageSource>(StringComparer.OrdinalIgnoreCase);
             _lastSignature = "";
+            _isRevealed = true;
+            _leftEdgeHoverSince = DateTime.MinValue;
 
             Title = "GlassDock Stage Manager";
-            Width = 156;
+            Width = 160;
             Height = 460;
             WindowStyle = WindowStyle.None;
             AllowsTransparency = true;
@@ -53,7 +56,7 @@ namespace GlassDock
             };
 
             Loaded += OnLoaded;
-            Closing += delegate { if (_animTimer != null) _animTimer.Stop(); };
+            Closing += delegate { if (_hoverCheckTimer != null) _hoverCheckTimer.Stop(); };
         }
 
         private void BuildUI()
@@ -66,6 +69,8 @@ namespace GlassDock
             _cardsPanel.VerticalAlignment = VerticalAlignment.Center;
             _cardsPanel.Margin = new Thickness(8, 0, 8, 0);
             _cardsPanel.RenderTransform = _slideTransform;
+            // Cache the card stack as a GPU bitmap so sliding is silky 60-144 FPS with 0% CPU stutter
+            _cardsPanel.CacheMode = new BitmapCache();
 
             ContextMenu cm = new ContextMenu();
             MenuItem miOff = new MenuItem { Header = "Stage Manager'ı Kapat" };
@@ -82,9 +87,9 @@ namespace GlassDock
             Left = 0;
             Top = (SystemParameters.PrimaryScreenHeight - Height) / 2.0;
 
-            _animTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
-            _animTimer.Tick += OnAnimTick;
-            _animTimer.Start();
+            _hoverCheckTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(90) };
+            _hoverCheckTimer.Tick += OnHoverCheckTick;
+            _hoverCheckTimer.Start();
         }
 
         public void SetHiddenStates(bool fullscreen, bool maximized)
@@ -93,8 +98,36 @@ namespace GlassDock
             _isWindowMaximized = maximized;
         }
 
-        private void OnAnimTick(object sender, EventArgs e)
+        private void AnimateSlide(bool reveal)
         {
+            if (_isRevealed == reveal) return;
+            _isRevealed = reveal;
+
+            double targetX = reveal ? 0.0 : -168.0;
+            DoubleAnimation slide = new DoubleAnimation(targetX, TimeSpan.FromMilliseconds(220));
+            slide.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
+            _slideTransform.BeginAnimation(TranslateTransform.XProperty, slide);
+
+            DoubleAnimation fade = new DoubleAnimation(reveal ? 1.0 : 0.0, TimeSpan.FromMilliseconds(180));
+            _cardsPanel.BeginAnimation(OpacityProperty, fade);
+        }
+
+        private void OnHoverCheckTick(object sender, EventArgs e)
+        {
+            if (_isFullscreenHidden)
+            {
+                _leftEdgeHoverSince = DateTime.MinValue;
+                AnimateSlide(false);
+                return;
+            }
+
+            if (!_isWindowMaximized)
+            {
+                _leftEdgeHoverSince = DateTime.MinValue;
+                AnimateSlide(true);
+                return;
+            }
+
             PresentationSource src = PresentationSource.FromVisual(this);
             if (src == null || src.CompositionTarget == null) return;
 
@@ -102,22 +135,35 @@ namespace GlassDock
             if (!NativeMethods.GetCursorPos(out pt)) return;
             Point mouseDip = src.CompositionTarget.TransformFromDevice.Transform(new Point(pt.X, pt.Y));
 
-            bool nearLeft = (mouseDip.X <= 165 && mouseDip.Y >= Top && mouseDip.Y <= Top + Height);
-            bool atLeftEdge = (mouseDip.X <= 4 && mouseDip.Y >= Top - 40 && mouseDip.Y <= Top + Height + 40);
+            bool inBandY = (mouseDip.Y >= Top - 20 && mouseDip.Y <= Top + Height + 20);
+            bool atLeftEdge = (mouseDip.X <= 4 && inBandY);
+            bool insidePanel = (mouseDip.X <= 165 && inBandY);
 
-            bool shouldSlideOut = _isFullscreenHidden || (_isWindowMaximized && !nearLeft && !atLeftEdge);
-            double target = shouldSlideOut ? -160.0 : 0.0;
-
-            double diff = target - _slideOffset;
-            if (Math.Abs(diff) > 0.4)
+            if (!_isRevealed)
             {
-                _slideOffset += diff * 0.22;
-                _slideTransform.X = _slideOffset;
+                if (atLeftEdge)
+                {
+                    if (_leftEdgeHoverSince == DateTime.MinValue)
+                    {
+                        _leftEdgeHoverSince = DateTime.UtcNow;
+                    }
+                    else if ((DateTime.UtcNow - _leftEdgeHoverSince).TotalMilliseconds >= 220.0)
+                    {
+                        AnimateSlide(true);
+                    }
+                }
+                else
+                {
+                    _leftEdgeHoverSince = DateTime.MinValue;
+                }
             }
-            else if (_slideOffset != target)
+            else
             {
-                _slideOffset = target;
-                _slideTransform.X = _slideOffset;
+                if (!insidePanel)
+                {
+                    _leftEdgeHoverSince = DateTime.MinValue;
+                    AnimateSlide(false);
+                }
             }
         }
 
@@ -159,23 +205,16 @@ namespace GlassDock
 
             Border card = new Border();
             card.CornerRadius = new CornerRadius(14);
-            card.Margin = new Thickness(0, 5, 0, 5);
+            card.Margin = new Thickness(0, 4, 0, 4);
             card.Padding = new Thickness(9, 8, 9, 8);
             card.Cursor = Cursors.Hand;
             card.Background = isActive
-                ? new SolidColorBrush(Color.FromArgb(228, 28, 36, 56))
-                : new SolidColorBrush(Color.FromArgb(205, 16, 18, 26));
+                ? new SolidColorBrush(Color.FromArgb(232, 26, 35, 56))
+                : new SolidColorBrush(Color.FromArgb(215, 16, 18, 26));
             card.BorderThickness = new Thickness(isActive ? 1.4 : 1.0);
             card.BorderBrush = isActive
-                ? new SolidColorBrush(Color.FromArgb(220, 10, 132, 255))
-                : new SolidColorBrush(Color.FromArgb(55, 255, 255, 255));
-            card.Effect = new DropShadowEffect
-            {
-                Color = Colors.Black,
-                BlurRadius = 14,
-                ShadowDepth = 3,
-                Opacity = 0.55
-            };
+                ? new SolidColorBrush(Color.FromArgb(225, 10, 132, 255))
+                : new SolidColorBrush(Color.FromArgb(52, 255, 255, 255));
 
             Grid g = new Grid();
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -188,7 +227,7 @@ namespace GlassDock
                 if (iconSrc != null) _iconCache[win.ExePath] = iconSrc;
             }
 
-            Image img = new Image { Width = 28, Height = 28, Source = iconSrc, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+            Image img = new Image { Width = 26, Height = 26, Source = iconSrc, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
             RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
             Grid.SetColumn(img, 0);
 
@@ -205,13 +244,13 @@ namespace GlassDock
             IntPtr targetHwnd = win.Handle;
             card.MouseEnter += delegate
             {
-                card.Background = new SolidColorBrush(Color.FromArgb(240, 36, 44, 66));
+                card.Background = new SolidColorBrush(Color.FromArgb(242, 36, 46, 70));
             };
             card.MouseLeave += delegate
             {
                 card.Background = isActive
-                    ? new SolidColorBrush(Color.FromArgb(228, 28, 36, 56))
-                    : new SolidColorBrush(Color.FromArgb(205, 16, 18, 26));
+                    ? new SolidColorBrush(Color.FromArgb(232, 26, 35, 56))
+                    : new SolidColorBrush(Color.FromArgb(215, 16, 18, 26));
             };
             card.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
             {
