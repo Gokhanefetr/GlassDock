@@ -23,16 +23,17 @@ namespace GlassDock
     public class DockConfig
     {
         public bool HideWindowsTaskbar { get; set; }
-        public bool ShowTopBar { get; set; }
-        public bool ShowDynamicIsland { get; set; }
         public bool ShowStageManager { get; set; }
         public bool EnableDynamicWallpaper { get; set; }
+        public string CustomWallpaperPath { get; set; }
         public string OriginalWallpaper { get; set; }
         public bool EnableMacCursors { get; set; }
         public int StandByIdleMinutes { get; set; }
         public bool AutoHideDock { get; set; }
         public bool SmartDodgeWindows { get; set; }
         public bool HideOnFullscreen { get; set; }
+        public bool MagnificationEnabled { get; set; }
+        public bool ShowMiniClock { get; set; }
         public string ThemeMode { get; set; }
         public double BaseIconSize { get; set; }
         public double MaxIconSize { get; set; }
@@ -41,19 +42,20 @@ namespace GlassDock
         public DockConfig()
         {
             HideWindowsTaskbar = true;
-            ShowTopBar = false;
-            ShowDynamicIsland = true;
-            ShowStageManager = true;
+            ShowStageManager = false;
             EnableDynamicWallpaper = true;
+            CustomWallpaperPath = "";
             OriginalWallpaper = "";
-            EnableMacCursors = true;
+            EnableMacCursors = false;
             StandByIdleMinutes = 5;
             AutoHideDock = false;
             SmartDodgeWindows = true;
             HideOnFullscreen = true;
-            ThemeMode = "transparent";
-            BaseIconSize = 38.0;
-            MaxIconSize = 54.0;
+            MagnificationEnabled = true;
+            ShowMiniClock = true;
+            ThemeMode = "dark_glass";
+            BaseIconSize = 42.0;
+            MaxIconSize = 58.0;
             PinnedApps = new List<DockItemConfig>();
         }
     }
@@ -82,8 +84,9 @@ namespace GlassDock
                     string json = File.ReadAllText(ConfigPath);
                     JavaScriptSerializer ser = new JavaScriptSerializer();
                     DockConfig cfg = ser.Deserialize<DockConfig>(json);
-                    if (cfg != null && cfg.PinnedApps != null && cfg.PinnedApps.Count > 0)
+                    if (cfg != null)
                     {
+                        if (cfg.PinnedApps == null) cfg.PinnedApps = new List<DockItemConfig>();
                         if (cfg.BaseIconSize < 30 || cfg.BaseIconSize > 72) cfg.BaseIconSize = 38;
                         if (cfg.MaxIconSize < cfg.BaseIconSize || cfg.MaxIconSize > 110) cfg.MaxIconSize = 54;
                         if (string.IsNullOrEmpty(cfg.ThemeMode)) cfg.ThemeMode = "dark_glass";
@@ -112,13 +115,7 @@ namespace GlassDock
         private static DockConfig CreateDefaultConfig()
         {
             DockConfig cfg = new DockConfig();
-            cfg.HideWindowsTaskbar = true;
-            cfg.ShowTopBar = false;
-            cfg.AutoHideDock = false;
-            cfg.BaseIconSize = 38.0;
-            cfg.MaxIconSize = 54.0;
 
-            // Always include File Explorer first (like Finder)
             cfg.PinnedApps.Add(new DockItemConfig
             {
                 Name = "Dosyalar",
@@ -128,7 +125,6 @@ namespace GlassDock
                 Kind = "app"
             });
 
-            // Auto-detect popular apps from user's Start Menu
             List<InstalledAppInfo> installed = ScanStartMenuShortcuts(false);
             string[] preferredNames = new string[]
             {
@@ -239,8 +235,7 @@ namespace GlassDock
                 }
             }
 
-            List<InstalledAppInfo> result = map.Values.OrderBy(delegate(InstalledAppInfo a) { return a.Name; }).ToList();
-            return result;
+            return map.Values.OrderBy(delegate(InstalledAppInfo a) { return a.Name; }).ToList();
         }
 
         private static void SafeCollectLnkFiles(string dir, List<string> results)
@@ -319,10 +314,10 @@ namespace GlassDock
                 shortcut = shellType.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
                 Type scType = shortcut.GetType();
                 scType.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { "powershell.exe" });
-                scType.InvokeMember("Arguments", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { string.Format("-STA -ExecutionPolicy Bypass -File \"{0}\"", psScript) });
+                scType.InvokeMember("Arguments", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { string.Format("-WindowStyle Hidden -STA -ExecutionPolicy Bypass -File \"{0}\"", psScript) });
                 scType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { AppDir });
-                scType.InvokeMember("WindowStyle", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { 1 });
-                scType.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { "GlassDock - Apple tarzı modern başlatıcı" });
+                scType.InvokeMember("WindowStyle", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { 7 }); // Minimized
+                scType.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { "GlassDock - Modern Apple tarzı Dock" });
                 scType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, shortcut, null);
             }
             catch { }
@@ -386,12 +381,15 @@ namespace GlassDock
 
         public static void LaunchItem(string path, string arguments)
         {
+            if (string.IsNullOrWhiteSpace(path)) return;
             try
             {
                 NativeMethods.AllowSetForegroundWindow(NativeMethods.ASFW_ANY);
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = path;
-                if (!string.IsNullOrEmpty(arguments))
+                // Do not double-pass arguments to .lnk shortcuts (ShellExecute uses the shortcut's own arguments)
+                bool isShortcut = path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase);
+                if (!isShortcut && !string.IsNullOrEmpty(arguments))
                 {
                     psi.Arguments = arguments;
                 }

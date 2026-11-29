@@ -6,6 +6,21 @@ try {
     $wpf = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\WPF"
     Add-Type -AssemblyName PresentationCore, PresentationFramework, WindowsBase, System.Xaml, System.Drawing, System.Windows.Forms, System.Web.Extensions, System.Data, System.Runtime.WindowsRuntime
 
+    $sources = @(
+        (Join-Path $dir "NativeMethods.cs"),
+        (Join-Path $dir "AudioHelper.cs"),
+        (Join-Path $dir "MacExtras.cs"),
+        (Join-Path $dir "AppModels.cs"),
+        (Join-Path $dir "StageManagerWindow.cs"),
+        (Join-Path $dir "StandByWindow.cs"),
+        (Join-Path $dir "ControlCenterWindow.cs"),
+        (Join-Path $dir "SettingsWindow.cs"),
+        (Join-Path $dir "WindowPickerWindow.cs"),
+        (Join-Path $dir "LaunchpadWindow.cs"),
+        (Join-Path $dir "DockWindow.cs"),
+        (Join-Path $dir "Program.cs")
+    )
+
     $refs = @(
         "$wpf\PresentationCore.dll",
         "$wpf\PresentationFramework.dll",
@@ -20,25 +35,9 @@ try {
         "Microsoft.CSharp.dll"
     )
 
-    $sources = @(
-        (Join-Path $dir "NativeMethods.cs"),
-        (Join-Path $dir "AudioHelper.cs"),
-        (Join-Path $dir "MacExtras.cs"),
-        (Join-Path $dir "AppModels.cs"),
-        (Join-Path $dir "TopBarWindow.cs"),
-        (Join-Path $dir "DynamicIslandWindow.cs"),
-        (Join-Path $dir "StageManagerWindow.cs"),
-        (Join-Path $dir "StandByWindow.cs"),
-        (Join-Path $dir "ControlCenterWindow.cs"),
-        (Join-Path $dir "WindowPickerWindow.cs"),
-        (Join-Path $dir "LaunchpadWindow.cs"),
-        (Join-Path $dir "DockWindow.cs"),
-        (Join-Path $dir "Program.cs")
-    )
-
     Add-Type -Path $sources -ReferencedAssemblies $refs -IgnoreWarnings
 
-    # Wire Native Windows 11 GSMTC Live Media Bridge (Spotify, YouTube, Chrome, Brave, VLC...)
+    # Wire Native Windows 11 GSMTC Live Media Bridge (for Control Center & StandBy)
     try {
         [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime] | Out-Null
         [Windows.Storage.Streams.IRandomAccessStreamWithContentType, Windows.Storage.Streams, ContentType=WindowsRuntime] | Out-Null
@@ -52,7 +51,7 @@ try {
 
         function Invoke-WinRtAwait($winRtOp, $resType) {
             $t = $script:asTaskGen.MakeGenericMethod($resType).Invoke($null, @($winRtOp))
-            $t.Wait(800) | Out-Null
+            $t.Wait(250) | Out-Null
             if ($t.IsCompleted -and -not $t.IsFaulted) { return $t.Result }
             return $null
         }
@@ -76,6 +75,9 @@ try {
                 $info.Artist = [string]$props.Artist
 
                 if ($props.Thumbnail -ne $null -and $info.Title -ne $cachedTitle -and -not [string]::IsNullOrWhiteSpace($info.Title)) {
+                    $wStream = $null
+                    $nStream = $null
+                    $ms = $null
                     try {
                         $wStream = Invoke-WinRtAwait ($props.Thumbnail.OpenReadAsync()) ([Windows.Storage.Streams.IRandomAccessStreamWithContentType])
                         if ($wStream -ne $null) {
@@ -83,10 +85,13 @@ try {
                             $ms = New-Object System.IO.MemoryStream
                             $nStream.CopyTo($ms)
                             $info.ThumbnailBytes = $ms.ToArray()
-                            $ms.Dispose()
-                            $nStream.Dispose()
                         }
                     } catch {}
+                    finally {
+                        if ($ms -ne $null) { $ms.Dispose() }
+                        if ($nStream -ne $null) { $nStream.Dispose() }
+                        if ($wStream -ne $null) { $wStream.Dispose() }
+                    }
                 }
             } catch {}
             return $info
@@ -94,7 +99,7 @@ try {
     } catch {}
 
     $deskName = [GlassDock.NativeMethods]::GetCurrentDesktopName()
-    "$(Get-Date -Format 's') GlassDock v4 (Live Media + Dynamic Island) starting on Desktop=$deskName ..." | Set-Content -LiteralPath $logFile -Encoding UTF8
+    "$(Get-Date -Format 's') GlassDock v6 starting on Desktop=$deskName ..." | Set-Content -LiteralPath $logFile -Encoding UTF8
     [GlassDock.Program]::RunHosted($dir)
 } catch {
     "$(Get-Date -Format 's') ERROR: $($_.Exception.ToString())" | Add-Content -LiteralPath $logFile -Encoding UTF8

@@ -12,10 +12,13 @@ namespace GlassDock
 {
     public class WindowPickerWindow : Window
     {
+        private Border _rootBorder;
+        private TranslateTransform _showTransform;
         private TextBlock _titleText;
         private StackPanel _listPanel;
-        private Button _newWinBtn;
         private Action _onNewWindow;
+
+        public string CurrentAppName { get; private set; }
 
         public WindowPickerWindow()
         {
@@ -53,17 +56,19 @@ namespace GlassDock
 
         private void BuildUI()
         {
-            Border root = new Border();
-            root.Background = new LinearGradientBrush(
+            _showTransform = new TranslateTransform(0, 0);
+            _rootBorder = new Border();
+            _rootBorder.RenderTransform = _showTransform;
+            _rootBorder.Background = new LinearGradientBrush(
                 Color.FromArgb(65, 28, 32, 46),
                 Color.FromArgb(95, 12, 14, 22),
                 new Point(0, 0), new Point(0, 1));
-            root.BorderBrush = new LinearGradientBrush(
+            _rootBorder.BorderBrush = new LinearGradientBrush(
                 Color.FromArgb(90, 255, 255, 255),
                 Color.FromArgb(25, 255, 255, 255),
                 new Point(0, 0), new Point(0, 1));
-            root.BorderThickness = new Thickness(1);
-            root.Padding = new Thickness(10);
+            _rootBorder.BorderThickness = new Thickness(1);
+            _rootBorder.Padding = new Thickness(10);
 
             StackPanel main = new StackPanel();
 
@@ -100,12 +105,13 @@ namespace GlassDock
             };
             main.Children.Add(newBtn);
 
-            root.Child = main;
-            Content = root;
+            _rootBorder.Child = main;
+            Content = _rootBorder;
         }
 
         public void ShowForApp(string appName, List<RunningWindowInfo> windows, double centerX, double dockTopY, Action onNewWindow)
         {
+            CurrentAppName = appName;
             _onNewWindow = onNewWindow;
             _titleText.Text = string.Format("{0}  ({1} açık pencere)", appName, windows.Count);
             _listPanel.Children.Clear();
@@ -161,26 +167,27 @@ namespace GlassDock
                 {
                     e.Handled = true;
                     Hide();
-                    NativeMethods.FocusOrToggleWindow(win.Handle);
+                    NativeMethods.FocusWindow(win.Handle);
                 };
 
                 _listPanel.Children.Add(row);
             }
 
-            UpdateLayout();
-            double h = ActualHeight > 20 ? ActualHeight : Math.Min(340, 90 + windows.Count * 36);
+            _rootBorder.Measure(new Size(Width, MaxHeight));
+            double h = Math.Min(MaxHeight, Math.Max(80, _rootBorder.DesiredSize.Height));
             double screenW = SystemParameters.PrimaryScreenWidth;
             Left = Math.Max(12, Math.Min(screenW - Width - 12, centerX - Width / 2.0));
             Top = Math.Max(20, dockTopY - h - 8);
 
             WindowState = WindowState.Normal;
-            Opacity = 0;
+            _rootBorder.Opacity = 0;
+            _showTransform.Y = 8;
             Show();
             Activate();
 
-            DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(140));
-            fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
-            BeginAnimation(OpacityProperty, fade);
+            CubicEase ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            _rootBorder.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease });
+            _showTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(8, 0, TimeSpan.FromMilliseconds(140)) { EasingFunction = ease });
         }
     }
 }

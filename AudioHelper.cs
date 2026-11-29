@@ -22,10 +22,23 @@ namespace GlassDock
         public static LiveMediaInfo LatestMedia = new LiveMediaInfo();
         private static string _cachedThumbTitle = "";
         private static ImageSource _cachedThumbImg = null;
+        private static DateTime _lastMediaPoll = DateTime.MinValue;
 
-        public static LiveMediaInfo PollLiveMedia()
+        static SystemControls()
+        {
+            // Initialize CPU baseline immediately so first read is accurate
+            try { GetCpuPercent(); } catch { }
+        }
+
+        public static LiveMediaInfo PollLiveMedia(bool force = false)
         {
             if (MediaPollFunc == null) return LatestMedia;
+            if (!force && (DateTime.UtcNow - _lastMediaPoll).TotalMilliseconds < 750)
+            {
+                return LatestMedia;
+            }
+            _lastMediaPoll = DateTime.UtcNow;
+
             try
             {
                 LiveMediaInfo info = MediaPollFunc(_cachedThumbTitle);
@@ -67,6 +80,7 @@ namespace GlassDock
             }
             catch { return null; }
         }
+
         // Hardware Media Keys
         private const byte VK_MEDIA_NEXT_TRACK = 0xB0;
         private const byte VK_MEDIA_PREV_TRACK = 0xB1;
@@ -86,7 +100,7 @@ namespace GlassDock
             keybd_event(vk, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
         }
 
-        // Live CPU & RAM Telemetry (zero overhead)
+        // Live CPU & RAM Telemetry (cached minimum interval so callers don't clobber deltas)
         [StructLayout(LayoutKind.Sequential)]
         private struct FILETIME { public uint Low; public uint High; }
 
@@ -114,6 +128,8 @@ namespace GlassDock
         private static ulong _prevKernel;
         private static ulong _prevUser;
         private static bool _cpuInit;
+        private static DateTime _lastCpuSample = DateTime.MinValue;
+        private static int _cachedCpuPct;
 
         private static ulong ToUInt64(FILETIME ft)
         {
@@ -122,8 +138,14 @@ namespace GlassDock
 
         public static int GetCpuPercent()
         {
+            DateTime now = DateTime.UtcNow;
+            if (_cpuInit && (now - _lastCpuSample).TotalMilliseconds < 400)
+            {
+                return _cachedCpuPct;
+            }
+
             FILETIME idle, kernel, user;
-            if (!GetSystemTimes(out idle, out kernel, out user)) return 0;
+            if (!GetSystemTimes(out idle, out kernel, out user)) return _cachedCpuPct;
 
             ulong curIdle = ToUInt64(idle);
             ulong curKernel = ToUInt64(kernel);
@@ -135,6 +157,7 @@ namespace GlassDock
                 _prevKernel = curKernel;
                 _prevUser = curUser;
                 _cpuInit = true;
+                _lastCpuSample = now;
                 return 0;
             }
 
@@ -145,12 +168,15 @@ namespace GlassDock
             _prevIdle = curIdle;
             _prevKernel = curKernel;
             _prevUser = curUser;
+            _lastCpuSample = now;
 
             ulong total = dKernel + dUser;
-            if (total == 0) return 0;
+            if (total == 0) return _cachedCpuPct;
+
             int pct = (int)Math.Round(((double)(total - dIdle) / (double)total) * 100.0);
             if (pct < 0) pct = 0;
             if (pct > 100) pct = 100;
+            _cachedCpuPct = pct;
             return pct;
         }
 
@@ -163,6 +189,28 @@ namespace GlassDock
                 return (int)mem.dwMemoryLoad;
             }
             return 0;
+        }
+
+        public static bool GetBatteryInfo(out int percent, out bool isCharging)
+        {
+            percent = 100;
+            isCharging = false;
+            try
+            {
+                System.Windows.Forms.PowerStatus ps = System.Windows.Forms.SystemInformation.PowerStatus;
+                if (ps.BatteryChargeStatus == System.Windows.Forms.BatteryChargeStatus.NoSystemBattery ||
+                    ps.BatteryChargeStatus == System.Windows.Forms.BatteryChargeStatus.Unknown)
+                {
+                    return false;
+                }
+                percent = Math.Max(0, Math.Min(100, (int)Math.Round(ps.BatteryLifePercent * 100.0f)));
+                isCharging = (ps.PowerLineStatus == System.Windows.Forms.PowerLineStatus.Online);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         // Core Audio Master Volume (IMMDeviceEnumerator -> IAudioEndpointVolume)
@@ -214,7 +262,6 @@ namespace GlassDock
             try
             {
                 enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorCom());
-                // eRender = 0, eMultimedia = 1
                 int hr = enumerator.GetDefaultAudioEndpoint(0, 1, out device);
                 if (hr != 0 || device == null) return null;
 

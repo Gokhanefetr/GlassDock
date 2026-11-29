@@ -11,6 +11,7 @@ namespace GlassDock
 {
     public class StandByWindow : Window
     {
+        private Grid _rootGrid;
         private TextBlock _hourText;
         private TextBlock _minText;
         private TextBlock _secText;
@@ -23,6 +24,9 @@ namespace GlassDock
         private DateTime _openedAt;
         private Point _initialMouse;
         private bool _hasInitialMouse;
+        private int _tickCount;
+
+        public Action<bool> OnVisibilityChanged;
 
         public StandByWindow()
         {
@@ -42,6 +46,7 @@ namespace GlassDock
 
             KeyDown += delegate { Dismiss(); };
             MouseDown += delegate { Dismiss(); };
+            Closing += delegate { if (_timer != null) _timer.Stop(); };
             MouseMove += delegate(object s, MouseEventArgs e)
             {
                 if ((DateTime.UtcNow - _openedAt).TotalMilliseconds < 900) return;
@@ -61,12 +66,11 @@ namespace GlassDock
 
             _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
             _timer.Tick += delegate { if (IsVisible) UpdateClock(); };
-            _timer.Start();
         }
 
         private void BuildUI()
         {
-            Grid root = new Grid();
+            _rootGrid = new Grid();
 
             StackPanel center = new StackPanel
             {
@@ -127,7 +131,7 @@ namespace GlassDock
             _dateText.Margin = new Thickness(0, 28, 0, 0);
             center.Children.Add(_dateText);
 
-            // Live Now Playing Pill (auto-shown when music is active)
+            // Live Now Playing Pill
             _musicPill = new Border();
             _musicPill.CornerRadius = new CornerRadius(18);
             _musicPill.Background = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255));
@@ -155,7 +159,7 @@ namespace GlassDock
             _musicPill.Child = mRow;
             center.Children.Add(_musicPill);
 
-            root.Children.Add(center);
+            _rootGrid.Children.Add(center);
 
             // Subtle Exit Hint
             TextBlock hint = new TextBlock();
@@ -166,9 +170,9 @@ namespace GlassDock
             hint.HorizontalAlignment = HorizontalAlignment.Center;
             hint.VerticalAlignment = VerticalAlignment.Bottom;
             hint.Margin = new Thickness(0, 0, 0, 26);
-            root.Children.Add(hint);
+            _rootGrid.Children.Add(hint);
 
-            Content = root;
+            Content = _rootGrid;
         }
 
         private Border CreateFlipCard(out TextBlock digitText)
@@ -201,7 +205,6 @@ namespace GlassDock
             digitText.VerticalAlignment = VerticalAlignment.Center;
             digitText.Margin = new Thickness(0, -10, 0, 0);
 
-            // Classic Fliqlo horizontal flip split line
             Border split = new Border();
             split.Height = 3;
             split.Background = new SolidColorBrush(Color.FromArgb(215, 6, 7, 10));
@@ -217,30 +220,41 @@ namespace GlassDock
         {
             _openedAt = DateTime.UtcNow;
             _hasInitialMouse = false;
-            UpdateClock();
+            _tickCount = 0;
 
-            Opacity = 0;
+            if (OnVisibilityChanged != null) OnVisibilityChanged(true);
+
+            UpdateClock();
+            _timer.Start();
+
+            _rootGrid.Opacity = 0;
             Show();
             Activate();
 
-            DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(320));
-            BeginAnimation(OpacityProperty, fade);
+            DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(300));
+            _rootGrid.BeginAnimation(OpacityProperty, fade);
         }
 
         private void Dismiss()
         {
-            if (IsVisible) Hide();
+            if (_timer != null) _timer.Stop();
+            if (IsVisible)
+            {
+                Hide();
+                if (OnVisibilityChanged != null) OnVisibilityChanged(false);
+            }
         }
 
         private void UpdateClock()
         {
+            _tickCount++;
             DateTime now = DateTime.Now;
             _hourText.Text = now.ToString("HH");
             _minText.Text = now.ToString("mm");
             _secText.Text = now.ToString("ss");
             _dateText.Text = now.ToString("dd MMMM yyyy  •  dddd").ToUpper();
 
-            LiveMediaInfo m = SystemControls.LatestMedia;
+            LiveMediaInfo m = (_tickCount % 4 == 1) ? SystemControls.PollLiveMedia() : SystemControls.LatestMedia;
             if (m != null && m.HasSession && !string.IsNullOrWhiteSpace(m.Title))
             {
                 _musicTitle.Text = m.Title;

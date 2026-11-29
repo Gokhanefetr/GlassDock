@@ -1,14 +1,25 @@
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32;
 
 namespace GlassDock
 {
+    public class WallpaperEntry
+    {
+        public string FileName { get; set; }
+        public string DisplayName { get; set; }
+        public string FilePath { get; set; }
+        public bool IsDynamicSlot { get; set; }
+    }
+
     public static class MacExtras
     {
         private const int SPI_SETDESKWALLPAPER = 0x0014;
@@ -84,7 +95,28 @@ namespace GlassDock
             return AreDesktopIconsVisible();
         }
 
-        // === 2. MACOS DYNAMIC WALLPAPER ENGINE ===
+        // === 2. WALLPAPER GALLERY & DYNAMIC WALLPAPER ENGINE ===
+        public static string GetWallpapersDir()
+        {
+            string wpDir = Path.Combine(AppCatalog.AppDir, "wallpapers");
+            try
+            {
+                if (!Directory.Exists(wpDir)) Directory.CreateDirectory(wpDir);
+            }
+            catch { }
+            return wpDir;
+        }
+
+        public static void OpenWallpapersFolder()
+        {
+            try
+            {
+                string dir = GetWallpapersDir();
+                Process.Start(new ProcessStartInfo { FileName = dir, UseShellExecute = true });
+            }
+            catch { }
+        }
+
         public static string GetCurrentWallpaperPath()
         {
             StringBuilder sb = new StringBuilder(512);
@@ -95,6 +127,19 @@ namespace GlassDock
         public static void SetWallpaperPath(string path)
         {
             if (string.IsNullOrEmpty(path) || !File.Exists(path)) return;
+            try
+            {
+                // Ensure Fill style so high-res wallpapers fit cleanly with zero stretching/black bars
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(@"Control Panel\Desktop", true))
+                {
+                    if (key != null)
+                    {
+                        key.SetValue("WallpaperStyle", "10");
+                        key.SetValue("TileWallpaper", "0");
+                    }
+                }
+            }
+            catch { }
             SystemParametersInfo(SPI_SETDESKWALLPAPER, 0, path, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE);
         }
 
@@ -109,181 +154,119 @@ namespace GlassDock
 
         public static string GetTimeSlotTurkishName(string slot)
         {
-            if (slot == "morning") return "Sabah (Şafak)";
-            if (slot == "day") return "Gündüz (Berrak)";
-            if (slot == "sunset") return "Gün Batımı";
-            return "Gece (Aurora)";
+            if (slot == "morning") return "Sabah — Yosemite Şafak";
+            if (slot == "day") return "Gündüz — Alp Dağları";
+            if (slot == "sunset") return "Gün Batımı — Altın Bulutlar";
+            return "Gece — Kuzey Işıkları";
+        }
+
+        public static string FormatWallpaperDisplayName(string fileNameWithoutExt)
+        {
+            string lower = (fileNameWithoutExt ?? "").ToLowerInvariant();
+            if (lower == "mac_morning") return "Sabah — Yosemite";
+            if (lower == "mac_day") return "Gündüz — Alp Dağları";
+            if (lower == "mac_sunset") return "Gün Batımı — Yayla";
+            if (lower == "mac_night") return "Gece — Kuzey Işıkları";
+            if (lower == "misty_pine_forest") return "Sisli Çam Ormanı";
+            if (lower == "pacific_coast") return "Pasifik Sahili";
+            if (lower == "starry_mountain_peak") return "Yıldızlı Zirve";
+            if (lower == "minimal_misty_pines") return "Minimal Sisli Orman";
+            if (lower == "winter_lake_snow") return "Karlı Göl";
+            if (lower == "neon_tokyo_night") return "Neon Tokyo Gecesi";
+
+            return fileNameWithoutExt.Replace('_', ' ').Replace('-', ' ').Trim();
+        }
+
+        public static List<WallpaperEntry> ListWallpapers()
+        {
+            List<WallpaperEntry> list = new List<WallpaperEntry>();
+            string wpDir = GetWallpapersDir();
+            if (!Directory.Exists(wpDir)) return list;
+
+            string[] exts = new string[] { ".jpg", ".jpeg", ".png", ".bmp" };
+            try
+            {
+                string[] files = Directory.GetFiles(wpDir);
+                foreach (string f in files)
+                {
+                    string ext = Path.GetExtension(f).ToLowerInvariant();
+                    if (!exts.Contains(ext)) continue;
+
+                    string nameNoExt = Path.GetFileNameWithoutExtension(f);
+                    string lower = nameNoExt.ToLowerInvariant();
+                    bool isDyn = (lower == "mac_morning" || lower == "mac_day" || lower == "mac_sunset" || lower == "mac_night");
+                    list.Add(new WallpaperEntry
+                    {
+                        FileName = Path.GetFileName(f),
+                        DisplayName = FormatWallpaperDisplayName(nameNoExt),
+                        FilePath = f,
+                        IsDynamicSlot = isDyn
+                    });
+                }
+            }
+            catch { }
+
+            return list
+                .OrderByDescending(delegate(WallpaperEntry w) { return w.IsDynamicSlot; })
+                .ThenBy(delegate(WallpaperEntry w) { return w.DisplayName; }, StringComparer.CurrentCultureIgnoreCase)
+                .ToList();
+        }
+
+        public static string FindDynamicWallpaperFile(string slot)
+        {
+            if (string.IsNullOrEmpty(slot)) slot = GetCurrentTimeSlot();
+            string wpDir = GetWallpapersDir();
+            string[] candidates = new string[]
+            {
+                Path.Combine(wpDir, "mac_" + slot + ".jpg"),
+                Path.Combine(wpDir, "mac_" + slot + ".jpeg"),
+                Path.Combine(wpDir, "mac_" + slot + ".png")
+            };
+            foreach (string c in candidates)
+            {
+                if (File.Exists(c)) return c;
+            }
+            return null;
         }
 
         public static void ApplyDynamicWallpaper(string slot)
         {
             if (string.IsNullOrEmpty(slot)) slot = GetCurrentTimeSlot();
-            string wpDir = Path.Combine(AppCatalog.AppDir, "wallpapers");
-            if (!Directory.Exists(wpDir)) Directory.CreateDirectory(wpDir);
-
-            string filePath = Path.Combine(wpDir, "mac_" + slot + ".png");
-            if (!File.Exists(filePath))
+            string found = FindDynamicWallpaperFile(slot);
+            if (!string.IsNullOrEmpty(found))
             {
-                GenerateAppleWallpaper(filePath, slot);
+                SetWallpaperPath(found);
+                return;
             }
-            SetWallpaperPath(filePath);
+
+            // Fallback: use any available photo in wallpapers/ folder
+            List<WallpaperEntry> all = ListWallpapers();
+            if (all.Count > 0)
+            {
+                SetWallpaperPath(all[0].FilePath);
+            }
         }
 
-        private static void GenerateAppleWallpaper(string outPath, string slot)
+        public static string CycleNextWallpaper(string currentPath)
         {
-            int w = 1920;
-            int h = 1080;
-            using (Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
-            using (Graphics g = Graphics.FromImage(bmp))
+            List<WallpaperEntry> all = ListWallpapers();
+            if (all.Count == 0) return null;
+
+            int idx = -1;
+            if (!string.IsNullOrEmpty(currentPath))
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-
-                Color skyTop, skyMid, skyBot, sunColor, m1, m2, m3, m4;
-                bool showStars = false;
-                bool showAurora = false;
-
-                if (slot == "morning")
+                idx = all.FindIndex(delegate(WallpaperEntry w)
                 {
-                    skyTop = Color.FromArgb(24, 52, 108);
-                    skyMid = Color.FromArgb(118, 134, 190);
-                    skyBot = Color.FromArgb(246, 192, 168);
-                    sunColor = Color.FromArgb(170, 255, 226, 178);
-                    m1 = Color.FromArgb(110, 122, 168);
-                    m2 = Color.FromArgb(74, 88, 134);
-                    m3 = Color.FromArgb(46, 56, 94);
-                    m4 = Color.FromArgb(24, 30, 52);
-                }
-                else if (slot == "day")
-                {
-                    skyTop = Color.FromArgb(14, 92, 196);
-                    skyMid = Color.FromArgb(62, 152, 232);
-                    skyBot = Color.FromArgb(164, 218, 248);
-                    sunColor = Color.FromArgb(150, 255, 255, 235);
-                    m1 = Color.FromArgb(84, 146, 206);
-                    m2 = Color.FromArgb(48, 104, 168);
-                    m3 = Color.FromArgb(26, 66, 122);
-                    m4 = Color.FromArgb(14, 38, 76);
-                }
-                else if (slot == "sunset")
-                {
-                    skyTop = Color.FromArgb(28, 18, 66);
-                    skyMid = Color.FromArgb(144, 54, 118);
-                    skyBot = Color.FromArgb(248, 136, 84);
-                    sunColor = Color.FromArgb(190, 255, 190, 120);
-                    m1 = Color.FromArgb(118, 48, 98);
-                    m2 = Color.FromArgb(78, 30, 74);
-                    m3 = Color.FromArgb(46, 18, 52);
-                    m4 = Color.FromArgb(22, 10, 30);
-                }
-                else // night
-                {
-                    skyTop = Color.FromArgb(5, 8, 22);
-                    skyMid = Color.FromArgb(12, 22, 52);
-                    skyBot = Color.FromArgb(22, 42, 78);
-                    sunColor = Color.FromArgb(110, 180, 225, 255);
-                    m1 = Color.FromArgb(24, 42, 76);
-                    m2 = Color.FromArgb(16, 28, 54);
-                    m3 = Color.FromArgb(10, 18, 36);
-                    m4 = Color.FromArgb(6, 10, 20);
-                    showStars = true;
-                    showAurora = true;
-                }
-
-                // 3-stop Apple sky gradient
-                using (LinearGradientBrush skyBrush = new LinearGradientBrush(new Rectangle(0, 0, w, h), skyTop, skyBot, LinearGradientMode.Vertical))
-                {
-                    ColorBlend blend = new ColorBlend(3);
-                    blend.Colors = new Color[] { skyTop, skyMid, skyBot };
-                    blend.Positions = new float[] { 0.0f, 0.52f, 1.0f };
-                    skyBrush.InterpolationColors = blend;
-                    g.FillRectangle(skyBrush, 0, 0, w, h);
-                }
-
-                // Soft Sun / Moon Radial Glow
-                float cx = slot == "morning" ? w * 0.72f : (slot == "sunset" ? w * 0.34f : w * 0.65f);
-                float cy = slot == "day" ? h * 0.24f : h * 0.48f;
-                using (GraphicsPath gp = new GraphicsPath())
-                {
-                    gp.AddEllipse(cx - 420, cy - 420, 840, 840);
-                    using (PathGradientBrush pgb = new PathGradientBrush(gp))
-                    {
-                        pgb.CenterColor = sunColor;
-                        pgb.SurroundColors = new Color[] { Color.FromArgb(0, sunColor) };
-                        g.FillPath(pgb, gp);
-                    }
-                }
-
-                // Night Aurora Ribbon + Crisp Stars
-                if (showAurora)
-                {
-                    using (GraphicsPath aur = new GraphicsPath())
-                    {
-                        aur.AddBezier(new PointF(-100, 320), new PointF(500, 120), new PointF(1300, 440), new PointF(2020, 180));
-                        aur.AddLine(2020, 380, -100, 520);
-                        aur.CloseFigure();
-                        using (LinearGradientBrush ab = new LinearGradientBrush(new Point(0, 100), new Point(w, 480),
-                            Color.FromArgb(52, 48, 225, 165), Color.FromArgb(46, 118, 92, 245)))
-                        {
-                            g.FillPath(ab, aur);
-                        }
-                    }
-                }
-
-                if (showStars)
-                {
-                    Random rng = new Random(2026);
-                    for (int i = 0; i < 160; i++)
-                    {
-                        float sx = (float)(rng.NextDouble() * w);
-                        float sy = (float)(rng.NextDouble() * (h * 0.56));
-                        float sz = 1.0f + (float)(rng.NextDouble() * 2.2);
-                        int alpha = rng.Next(90, 235);
-                        using (SolidBrush sb = new SolidBrush(Color.FromArgb(alpha, 240, 248, 255)))
-                        {
-                            g.FillEllipse(sb, sx, sy, sz, sz);
-                        }
-                    }
-                }
-
-                // 4 Layered Apple Monterey/Big Sur Mountain Ridges
-                DrawMountainLayer(g, w, h, 0.54f, m1, 101, 110);
-                DrawMountainLayer(g, w, h, 0.65f, m2, 202, 95);
-                DrawMountainLayer(g, w, h, 0.77f, m3, 303, 75);
-                DrawMountainLayer(g, w, h, 0.87f, m4, 404, 52);
-
-                bmp.Save(outPath, ImageFormat.Png);
+                    return string.Equals(w.FilePath, currentPath, StringComparison.OrdinalIgnoreCase);
+                });
             }
+            int nextIdx = (idx + 1) % all.Count;
+            string nextPath = all[nextIdx].FilePath;
+            SetWallpaperPath(nextPath);
+            return nextPath;
         }
 
-        private static void DrawMountainLayer(Graphics g, int w, int h, float baseRatio, Color col, int seed, int amp)
-        {
-            Random rng = new Random(seed);
-            int steps = 10;
-            PointF[] pts = new PointF[steps + 1];
-            float baseY = h * baseRatio;
-            for (int i = 0; i <= steps; i++)
-            {
-                float x = (float)i * w / steps;
-                float wave = (float)(Math.Sin(i * 0.9 + seed) * amp * 0.65 + (rng.NextDouble() - 0.5) * amp);
-                pts[i] = new PointF(x, baseY + wave);
-            }
-
-            using (GraphicsPath gp = new GraphicsPath())
-            {
-                gp.AddCurve(pts, 0.45f);
-                gp.AddLine(w, h, 0, h);
-                gp.CloseFigure();
-
-                Color darkCol = Color.FromArgb(255, Math.Max(0, col.R - 18), Math.Max(0, col.G - 18), Math.Max(0, col.B - 18));
-                using (LinearGradientBrush b = new LinearGradientBrush(new Point(0, (int)(baseY - amp)), new Point(0, h), col, darkCol))
-                {
-                    g.FillPath(b, gp);
-                }
-            }
-        }
-
-        // === 3. MACOS BLACK-AND-WHITE CURSOR PACK ===
+        // === 3. REFINED MACOS CURSOR PACK (OPT-IN) ===
         public static bool ApplyMacCursors(bool enable)
         {
             try
@@ -297,13 +280,13 @@ namespace GlassDock
 
                     if (enable)
                     {
-                        string arrowPath = Path.Combine(curDir, "mac_arrow.cur");
-                        string handPath = Path.Combine(curDir, "mac_hand.cur");
-                        string ibeamPath = Path.Combine(curDir, "mac_ibeam.cur");
+                        string arrowPath = Path.Combine(curDir, "mac_arrow_v2.cur");
+                        string handPath = Path.Combine(curDir, "mac_hand_v2.cur");
+                        string ibeamPath = Path.Combine(curDir, "mac_ibeam_v2.cur");
 
-                        GenerateMacArrowCursor(arrowPath);
-                        GenerateMacHandCursor(handPath);
-                        GenerateMacIBeamCursor(ibeamPath);
+                        if (!File.Exists(arrowPath)) GenerateMacArrowCursor(arrowPath);
+                        if (!File.Exists(handPath)) GenerateMacHandCursor(handPath);
+                        if (!File.Exists(ibeamPath)) GenerateMacIBeamCursor(ibeamPath);
 
                         key.SetValue("Arrow", arrowPath);
                         key.SetValue("Hand", handPath);
@@ -311,7 +294,6 @@ namespace GlassDock
                     }
                     else
                     {
-                        // Restore Windows 11 clean default system cursors
                         key.SetValue("Arrow", "");
                         key.SetValue("Hand", "");
                         key.SetValue("IBeam", "");
@@ -325,60 +307,92 @@ namespace GlassDock
 
         private static void GenerateMacArrowCursor(string path)
         {
-            // Authentic crisp 32x32 Apple macOS Jet-Black Arrow with Pure White Outline
             using (Bitmap bmp = new Bitmap(32, 32, PixelFormat.Format32bppArgb))
             using (Graphics g = Graphics.FromImage(bmp))
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.Clear(Color.Transparent);
 
                 PointF[] arrow = new PointF[]
                 {
-                    new PointF(4.0f, 3.0f),
-                    new PointF(4.0f, 24.5f),
-                    new PointF(9.4f, 19.6f),
-                    new PointF(13.2f, 27.6f),
-                    new PointF(16.2f, 26.2f),
-                    new PointF(12.4f, 18.2f),
-                    new PointF(19.6f, 18.2f)
+                    new PointF(5.0f, 3.0f),
+                    new PointF(5.0f, 22.8f),
+                    new PointF(9.8f, 18.2f),
+                    new PointF(13.2f, 25.8f),
+                    new PointF(15.8f, 24.6f),
+                    new PointF(12.4f, 17.0f),
+                    new PointF(18.8f, 17.0f)
                 };
 
-                using (Pen whiteOutline = new Pen(Color.White, 3.0f) { LineJoin = LineJoin.Round })
+                using (Pen shadow = new Pen(Color.FromArgb(65, 0, 0, 0), 3.6f) { LineJoin = LineJoin.Round })
+                {
+                    g.TranslateTransform(0.8f, 1.0f);
+                    g.DrawPolygon(shadow, arrow);
+                    g.ResetTransform();
+                }
+                using (Pen whiteOutline = new Pen(Color.White, 2.6f) { LineJoin = LineJoin.Round })
                 {
                     g.DrawPolygon(whiteOutline, arrow);
                 }
-                using (SolidBrush blackFill = new SolidBrush(Color.FromArgb(255, 14, 14, 18)))
+                using (SolidBrush blackFill = new SolidBrush(Color.FromArgb(255, 16, 16, 20)))
                 {
                     g.FillPolygon(blackFill, arrow);
                 }
 
-                SaveBitmapAsCur(bmp, path, 4, 3);
+                SaveBitmapAsCur(bmp, path, 5, 3);
             }
         }
 
         private static void GenerateMacHandCursor(string path)
         {
+            // Clean, proportional rounded pointer hand silhouette
             using (Bitmap bmp = new Bitmap(32, 32, PixelFormat.Format32bppArgb))
             using (Graphics g = Graphics.FromImage(bmp))
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.Clear(Color.Transparent);
 
-                using (GraphicsPath gp = new GraphicsPath())
+                using (GraphicsPath hand = new GraphicsPath())
                 {
-                    // Sleek Apple pointer finger + palm silhouette
-                    gp.AddRectangle(new RectangleF(12, 3, 4.5f, 13));
-                    gp.AddRectangle(new RectangleF(16.5f, 9, 4, 9));
-                    gp.AddRectangle(new RectangleF(20.5f, 10.5f, 3.8f, 8));
-                    gp.AddEllipse(new RectangleF(9.5f, 13, 15.5f, 14));
-                    using (Pen outline = new Pen(Color.FromArgb(255, 18, 18, 22), 2.4f) { LineJoin = LineJoin.Round })
+                    // Index finger tip -> right side fingers -> rounded palm -> thumb -> index left side
+                    PointF[] outline = new PointF[]
                     {
-                        g.DrawPath(outline, gp);
+                        new PointF(12.5f, 3.5f),
+                        new PointF(14.5f, 3.5f),
+                        new PointF(15.2f, 11.2f),
+                        new PointF(18.0f, 10.6f),
+                        new PointF(18.6f, 12.2f),
+                        new PointF(21.2f, 11.4f),
+                        new PointF(21.8f, 13.0f),
+                        new PointF(24.0f, 12.6f),
+                        new PointF(24.4f, 18.5f),
+                        new PointF(22.2f, 25.0f),
+                        new PointF(12.4f, 25.0f),
+                        new PointF(8.2f, 18.8f),
+                        new PointF(7.2f, 15.2f),
+                        new PointF(9.4f, 14.0f),
+                        new PointF(11.6f, 16.4f),
+                        new PointF(11.6f, 4.5f)
+                    };
+                    hand.AddClosedCurve(outline, 0.22f);
+
+                    using (Pen darkEdge = new Pen(Color.FromArgb(255, 22, 22, 26), 2.2f) { LineJoin = LineJoin.Round })
+                    {
+                        g.DrawPath(darkEdge, hand);
                     }
-                    g.FillPath(Brushes.White, gp);
+                    g.FillPath(Brushes.White, hand);
+
+                    using (Pen crease = new Pen(Color.FromArgb(150, 30, 30, 36), 1.0f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                    {
+                        g.DrawLine(crease, 15.2f, 12.0f, 15.2f, 16.5f);
+                        g.DrawLine(crease, 18.5f, 12.6f, 18.5f, 16.8f);
+                        g.DrawLine(crease, 21.6f, 13.4f, 21.6f, 17.0f);
+                    }
                 }
 
-                SaveBitmapAsCur(bmp, path, 14, 3);
+                SaveBitmapAsCur(bmp, path, 13, 3);
             }
         }
 
@@ -387,11 +401,11 @@ namespace GlassDock
             using (Bitmap bmp = new Bitmap(32, 32, PixelFormat.Format32bppArgb))
             using (Graphics g = Graphics.FromImage(bmp))
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.SmoothingMode = SmoothingMode.HighQuality;
                 g.Clear(Color.Transparent);
 
-                using (Pen wPen = new Pen(Color.White, 3.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                using (Pen bPen = new Pen(Color.FromArgb(255, 18, 18, 22), 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                using (Pen wPen = new Pen(Color.White, 3.2f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                using (Pen bPen = new Pen(Color.FromArgb(255, 18, 18, 22), 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 {
                     g.DrawLine(wPen, 16, 6, 16, 26);
                     g.DrawLine(wPen, 12, 6, 20, 6);
@@ -406,7 +420,6 @@ namespace GlassDock
             }
         }
 
-        // Writes a modern PNG-in-CUR (supported natively on Windows Vista through Windows 11!)
         private static void SaveBitmapAsCur(Bitmap bmp, string path, ushort hotX, ushort hotY)
         {
             byte[] pngBytes;
@@ -419,20 +432,18 @@ namespace GlassDock
             using (FileStream fs = new FileStream(path, FileMode.Create, FileAccess.Write))
             using (BinaryWriter bw = new BinaryWriter(fs))
             {
-                // ICONDIR header (6 bytes)
-                bw.Write((ushort)0); // Reserved
-                bw.Write((ushort)2); // Type = 2 (CUR)
-                bw.Write((ushort)1); // Image count = 1
+                bw.Write((ushort)0);
+                bw.Write((ushort)2);
+                bw.Write((ushort)1);
 
-                // ICONDIRENTRY (16 bytes)
                 bw.Write((byte)(bmp.Width >= 256 ? 0 : bmp.Width));
                 bw.Write((byte)(bmp.Height >= 256 ? 0 : bmp.Height));
-                bw.Write((byte)0); // Color palette
-                bw.Write((byte)0); // Reserved
-                bw.Write(hotX);    // Hotspot X
-                bw.Write(hotY);    // Hotspot Y
-                bw.Write((uint)pngBytes.Length); // Data size
-                bw.Write((uint)22); // Offset = 6 + 16
+                bw.Write((byte)0);
+                bw.Write((byte)0);
+                bw.Write(hotX);
+                bw.Write(hotY);
+                bw.Write((uint)pngBytes.Length);
+                bw.Write((uint)22);
 
                 bw.Write(pngBytes);
             }

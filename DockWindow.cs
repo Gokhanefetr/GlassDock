@@ -13,12 +13,16 @@ using System.Windows.Media.Effects;
 using System.Windows.Shapes;
 using System.Windows.Shell;
 using System.Windows.Threading;
+using Microsoft.Win32;
 
 namespace GlassDock
 {
     public class DockBackdropWindow : Window
     {
         private uint _tint;
+        private IntPtr _hwnd;
+
+        public IntPtr Hwnd { get { return _hwnd; } }
 
         public DockBackdropWindow(uint initialTint)
         {
@@ -45,12 +49,12 @@ namespace GlassDock
 
             SourceInitialized += delegate
             {
-                IntPtr hwnd = new WindowInteropHelper(this).Handle;
-                int exStyle = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
-                NativeMethods.SetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE,
+                _hwnd = new WindowInteropHelper(this).Handle;
+                int exStyle = NativeMethods.GetWindowLong(_hwnd, NativeMethods.GWL_EXSTYLE);
+                NativeMethods.SetWindowLong(_hwnd, NativeMethods.GWL_EXSTYLE,
                     exStyle | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_TRANSPARENT | NativeMethods.WS_EX_NOACTIVATE);
 
-                NativeMethods.EnableAcrylicGlass(hwnd, _tint, NativeMethods.DWMWCP_ROUND);
+                NativeMethods.EnableAcrylicGlass(_hwnd, _tint, NativeMethods.DWMWCP_ROUND);
             };
         }
 
@@ -59,13 +63,23 @@ namespace GlassDock
             _tint = abgrTint;
             try
             {
-                IntPtr hwnd = new WindowInteropHelper(this).Handle;
-                if (hwnd != IntPtr.Zero)
+                if (_hwnd == IntPtr.Zero) _hwnd = new WindowInteropHelper(this).Handle;
+                if (_hwnd != IntPtr.Zero)
                 {
-                    NativeMethods.EnableAcrylicGlass(hwnd, _tint, NativeMethods.DWMWCP_ROUND);
+                    NativeMethods.EnableAcrylicGlass(_hwnd, _tint, NativeMethods.DWMWCP_ROUND);
                 }
             }
             catch { }
+        }
+
+        public void MoveResizeBehindAtomic(IntPtr dockHwnd, int pxLeft, int pxTop, int pxWidth, int pxHeight)
+        {
+            if (_hwnd == IntPtr.Zero) _hwnd = new WindowInteropHelper(this).Handle;
+            if (_hwnd == IntPtr.Zero) return;
+
+            IntPtr insertAfter = (dockHwnd != IntPtr.Zero) ? dockHwnd : NativeMethods.HWND_TOPMOST;
+            NativeMethods.SetWindowPos(_hwnd, insertAfter, pxLeft, pxTop, pxWidth, pxHeight,
+                NativeMethods.SWP_NOACTIVATE);
         }
     }
 
@@ -103,14 +117,14 @@ namespace GlassDock
 
         private DockConfig _config;
         private DockBackdropWindow _backdrop;
-        private TopBarWindow _topBar;
-        private DynamicIslandWindow _island;
         private StageManagerWindow _stageManager;
         private StandByWindow _standBy;
         private LaunchpadWindow _launchpad;
         private ControlCenterWindow _controlCenter;
         private WindowPickerWindow _windowPicker;
+        private SettingsWindow _settingsWindow;
         private string _lastWallpaperSlot;
+        private IntPtr _lastForegroundHwnd;
 
         private Canvas _overlayCanvas;
         private Grid _dockContainer;
@@ -128,20 +142,25 @@ namespace GlassDock
         private DispatcherTimer _pollTimer;
         private System.Windows.Forms.NotifyIcon _trayIcon;
         private HwndSource _hwndSource;
+        private IntPtr _myHwnd;
         private int _myPid;
         private int _pollTick;
         private bool _isClosing;
         private bool _isFullscreenActive;
         private bool _isWindowDodging;
+        private bool _isLeftOverlapped;
+        private bool _isStandByActive;
         private bool _dockRevealed;
+        private bool _isClickThrough;
+        private int _openContextMenuCount;
         private DateTime _bottomEdgeHoverSince;
         private double _autoHideOffset;
-        private double _lastBgLeft, _lastBgTop, _lastBgW, _lastBgH;
+        private int _lastBgX, _lastBgY, _lastBgW, _lastBgH;
 
         // Drag-to-reorder state for pinned icons
         private DockSlot _dragSlot;
         private Point _dragStartPoint;
-        private bool _didReorderDrag;
+        private bool _didDragReorder;
 
         public DockWindow()
         {
@@ -161,12 +180,14 @@ namespace GlassDock
             ShowInTaskbar = false;
             ResizeMode = ResizeMode.NoResize;
             AllowDrop = true;
-            Height = 112;
+            Height = 128;
 
             _launchpad = new LaunchpadWindow();
             _launchpad.OnPinRequested = HandlePinFromLaunchpad;
             _launchpad.OnPinFolderRequested = HandlePinDroppedPath;
             _launchpad.OnOpenControlCenter = ToggleControlCenter;
+            _launchpad.OnOpenSettings = delegate { OpenSettings("themes"); };
+            _launchpad.OnNextWallpaper = CycleNextWallpaper;
             _launchpad.OnOpenStandBy = ShowStandByClock;
             _launchpad.OnToggleDesktopIcons = HandleToggleDesktopIcons;
             _launchpad.OnToggleStageManager = ToggleStageManager;
@@ -176,8 +197,26 @@ namespace GlassDock
             _controlCenter = new ControlCenterWindow();
             _controlCenter.OnOpenStandBy = ShowStandByClock;
             _controlCenter.OnToggleDesktopIcons = HandleToggleDesktopIcons;
+            _controlCenter.OnOpenSettings = delegate { OpenSettings("themes"); };
+            _controlCenter.OnNextWallpaper = CycleNextWallpaper;
+
+            _settingsWindow = new SettingsWindow();
+            _settingsWindow.OnSetTheme = SetTheme;
+            _settingsWindow.OnSetIconSize = SetIconSizePreset;
+            _settingsWindow.OnConfigChanged = HandleConfigChangedFromSettings;
+            _settingsWindow.OnToggleTaskbar = ToggleWindowsTaskbar;
+            _settingsWindow.OnToggleStageManager = ToggleStageManager;
+            _settingsWindow.OnToggleMacCursors = ToggleMacCursors;
+            _settingsWindow.OnToggleDynamicWallpaper = ToggleDynamicWallpaper;
+            _settingsWindow.OnSelectWallpaper = SelectCustomWallpaper;
+            _settingsWindow.OnNextWallpaper = CycleNextWallpaper;
+            _settingsWindow.OnToggleDesktopIcons = HandleToggleDesktopIcons;
+            _settingsWindow.OnOpenStandBy = ShowStandByClock;
+            _settingsWindow.OnToggleStartup = ToggleStartup;
+
             _windowPicker = new WindowPickerWindow();
             _standBy = new StandByWindow();
+            _standBy.OnVisibilityChanged = HandleStandByVisibilityChanged;
 
             BuildUI();
             SetupTrayIcon();
@@ -186,9 +225,45 @@ namespace GlassDock
             DragLeave += OnExternalDragLeave;
             Drop += OnExternalDrop;
 
+            SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+
             SourceInitialized += OnSourceInitialized;
             Loaded += OnLoaded;
             Closing += OnClosing;
+        }
+
+        private void OnDisplaySettingsChanged(object sender, EventArgs e)
+        {
+            Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if (_isClosing) return;
+                RepositionDock();
+                _lastBgW = 0;
+                SyncBackdrop();
+                if (_stageManager != null) _stageManager.RepositionLeftCenter();
+            }));
+        }
+
+        private void HandleStandByVisibilityChanged(bool visible)
+        {
+            _isStandByActive = visible;
+            if (visible)
+            {
+                if (_launchpad.IsVisible) _launchpad.Hide();
+                if (_controlCenter.IsVisible) _controlCenter.Hide();
+                if (_windowPicker.IsVisible) _windowPicker.Hide();
+                if (_settingsWindow != null && _settingsWindow.IsVisible) _settingsWindow.Hide();
+                if (_backdrop != null && _backdrop.IsVisible) _backdrop.Hide();
+                Visibility = Visibility.Hidden;
+                if (_stageManager != null) _stageManager.Visibility = Visibility.Hidden;
+            }
+            else
+            {
+                Visibility = Visibility.Visible;
+                if (_stageManager != null) _stageManager.Visibility = Visibility.Visible;
+                _lastBgW = 0;
+                SyncBackdrop();
+            }
         }
 
         private void BuildUI()
@@ -206,14 +281,14 @@ namespace GlassDock
 
             Border tipPill = new Border();
             tipPill.CornerRadius = new CornerRadius(9);
-            tipPill.Background = new SolidColorBrush(Color.FromArgb(236, 22, 24, 34));
-            tipPill.BorderBrush = new SolidColorBrush(Color.FromArgb(65, 255, 255, 255));
+            tipPill.Background = new SolidColorBrush(Color.FromArgb(240, 20, 22, 32));
+            tipPill.BorderBrush = new SolidColorBrush(Color.FromArgb(68, 255, 255, 255));
             tipPill.BorderThickness = new Thickness(1);
             tipPill.Padding = new Thickness(11, 4, 11, 4);
             tipPill.Effect = new DropShadowEffect
             {
                 Color = Colors.Black,
-                BlurRadius = 12,
+                BlurRadius = 10,
                 ShadowDepth = 2,
                 Opacity = 0.5
             };
@@ -226,7 +301,7 @@ namespace GlassDock
 
             Polygon arrow = new Polygon();
             arrow.Points = new PointCollection(new Point[] { new Point(0, 0), new Point(8, 0), new Point(4, 4) });
-            arrow.Fill = new SolidColorBrush(Color.FromArgb(236, 22, 24, 34));
+            arrow.Fill = new SolidColorBrush(Color.FromArgb(240, 20, 22, 32));
             arrow.HorizontalAlignment = HorizontalAlignment.Center;
             arrow.Margin = new Thickness(0, -1, 0, 0);
 
@@ -242,12 +317,12 @@ namespace GlassDock
             _dockContainer.Margin = new Thickness(0, 0, 0, 7);
             _dockContainer.RenderTransform = _dockHideTransform;
 
-            // Liquid Glass Pill Rim (sits right on top of Hardware Acrylic Backdrop)
+            // Liquid Glass Pill Rim (aligned cleanly with Windows 11 DWMWCP_ROUND hardware acrylic backdrop)
             _dockPill = new Border();
             _dockPill.Height = GetPillHeightForBaseSize(_config.BaseIconSize);
             _dockPill.MinWidth = 100;
             _dockPill.VerticalAlignment = VerticalAlignment.Bottom;
-            _dockPill.CornerRadius = new CornerRadius(15);
+            _dockPill.CornerRadius = new CornerRadius(10);
             _dockPill.BorderThickness = new Thickness(1);
             _dockPill.ContextMenu = BuildDockContextMenu();
 
@@ -273,10 +348,10 @@ namespace GlassDock
 
         private uint GetAcrylicTintForTheme(string theme)
         {
-            if (theme == "light_glass") return 0x8AF4F2EE;
-            if (theme == "transparent") return 0x26181614;
-            if (theme == "neon_glow") return 0xB81C1410;
-            return 0x9E201814; // dark_glass
+            if (theme == "light_glass") return 0x9CF4F2EE;
+            if (theme == "transparent") return 0x01181614;
+            if (theme == "neon_glow") return 0xC6201410;
+            return 0xB8201814; // dark_glass
         }
 
         private void ApplyThemeVisuals()
@@ -291,18 +366,17 @@ namespace GlassDock
             if (t == "light_glass")
             {
                 _dockPill.Background = new LinearGradientBrush(
-                    Color.FromArgb(95, 255, 255, 255),
-                    Color.FromArgb(45, 230, 235, 245),
+                    Color.FromArgb(115, 255, 255, 255),
+                    Color.FromArgb(58, 228, 234, 245),
                     new Point(0, 0), new Point(0, 1));
                 _dockPill.BorderBrush = new LinearGradientBrush(
-                    Color.FromArgb(190, 255, 255, 255),
-                    Color.FromArgb(75, 200, 210, 225),
+                    Color.FromArgb(205, 255, 255, 255),
+                    Color.FromArgb(85, 195, 208, 226),
                     new Point(0, 0), new Point(0, 1));
-                _dockPill.BorderThickness = new Thickness(1.1);
+                _dockPill.BorderThickness = new Thickness(1);
             }
             else if (t == "transparent")
             {
-                // 100% pure transparent — floating icons directly over wallpaper, no box!
                 _dockPill.Background = Brushes.Transparent;
                 _dockPill.BorderBrush = Brushes.Transparent;
                 _dockPill.BorderThickness = new Thickness(0);
@@ -311,34 +385,34 @@ namespace GlassDock
             else if (t == "neon_glow")
             {
                 _dockPill.Background = new LinearGradientBrush(
-                    Color.FromArgb(55, 24, 28, 48),
-                    Color.FromArgb(30, 10, 12, 22),
+                    Color.FromArgb(68, 24, 28, 48),
+                    Color.FromArgb(42, 10, 12, 22),
                     new Point(0, 0), new Point(0, 1));
                 LinearGradientBrush neon = new LinearGradientBrush();
                 neon.StartPoint = new Point(0, 0);
                 neon.EndPoint = new Point(1, 1);
-                neon.GradientStops.Add(new GradientStop(Color.FromArgb(220, 10, 132, 255), 0.0));
-                neon.GradientStops.Add(new GradientStop(Color.FromArgb(220, 191, 90, 242), 0.5));
-                neon.GradientStops.Add(new GradientStop(Color.FromArgb(220, 100, 210, 255), 1.0));
+                neon.GradientStops.Add(new GradientStop(Color.FromArgb(230, 10, 132, 255), 0.0));
+                neon.GradientStops.Add(new GradientStop(Color.FromArgb(230, 191, 90, 242), 0.5));
+                neon.GradientStops.Add(new GradientStop(Color.FromArgb(230, 100, 210, 255), 1.0));
                 _dockPill.BorderBrush = neon;
-                _dockPill.BorderThickness = new Thickness(1.5);
+                _dockPill.BorderThickness = new Thickness(1.4);
             }
             else // dark_glass
             {
                 _dockPill.Background = new LinearGradientBrush(
-                    Color.FromArgb(44, 255, 255, 255),
-                    Color.FromArgb(14, 15, 18, 28),
+                    Color.FromArgb(52, 255, 255, 255),
+                    Color.FromArgb(22, 12, 16, 26),
                     new Point(0, 0), new Point(0, 1));
                 _dockPill.BorderBrush = new LinearGradientBrush(
-                    Color.FromArgb(120, 255, 255, 255),
-                    Color.FromArgb(28, 255, 255, 255),
+                    Color.FromArgb(115, 255, 255, 255),
+                    Color.FromArgb(30, 255, 255, 255),
                     new Point(0, 0), new Point(0, 1));
                 _dockPill.BorderThickness = new Thickness(1);
             }
 
             bool isLight = (t == "light_glass");
-            if (_dockClockTime != null) _dockClockTime.Foreground = isLight ? new SolidColorBrush(Color.FromRgb(22, 24, 30)) : Brushes.White;
-            if (_dockClockDate != null) _dockClockDate.Foreground = isLight ? new SolidColorBrush(Color.FromArgb(190, 30, 34, 44)) : new SolidColorBrush(Color.FromArgb(180, 255, 255, 255));
+            if (_dockClockTime != null) _dockClockTime.Foreground = isLight ? new SolidColorBrush(Color.FromRgb(20, 22, 28)) : Brushes.White;
+            if (_dockClockDate != null) _dockClockDate.Foreground = isLight ? new SolidColorBrush(Color.FromArgb(195, 30, 34, 44)) : new SolidColorBrush(Color.FromArgb(205, 255, 255, 255));
         }
 
         private void OnExternalDragEnter(object sender, DragEventArgs e)
@@ -394,18 +468,18 @@ namespace GlassDock
 
         private void OnSourceInitialized(object sender, EventArgs e)
         {
-            IntPtr hwnd = new WindowInteropHelper(this).Handle;
-            int exStyle = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
-            NativeMethods.SetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE,
+            _myHwnd = new WindowInteropHelper(this).Handle;
+            int exStyle = NativeMethods.GetWindowLong(_myHwnd, NativeMethods.GWL_EXSTYLE);
+            NativeMethods.SetWindowLong(_myHwnd, NativeMethods.GWL_EXSTYLE,
                 exStyle | NativeMethods.WS_EX_TOOLWINDOW | NativeMethods.WS_EX_NOACTIVATE);
 
-            _hwndSource = HwndSource.FromHwnd(hwnd);
+            _hwndSource = HwndSource.FromHwnd(_myHwnd);
             if (_hwndSource != null)
             {
                 _hwndSource.AddHook(WndProc);
-                NativeMethods.RegisterHotKey(hwnd, HOTKEY_ID, NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, NativeMethods.VK_SPACE);
-                NativeMethods.RegisterHotKey(hwnd, HOTKEY_STANDBY, NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, 0x53); // Alt + S
-                NativeMethods.RegisterHotKey(hwnd, HOTKEY_DESKICONS, NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, 0x48); // Alt + H
+                NativeMethods.RegisterHotKey(_myHwnd, HOTKEY_ID, NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, NativeMethods.VK_SPACE);
+                NativeMethods.RegisterHotKey(_myHwnd, HOTKEY_STANDBY, NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, 0x53); // Alt + S
+                NativeMethods.RegisterHotKey(_myHwnd, HOTKEY_DESKICONS, NativeMethods.MOD_ALT | NativeMethods.MOD_NOREPEAT, 0x48); // Alt + H
             }
         }
 
@@ -429,16 +503,6 @@ namespace GlassDock
                 _backdrop.Show();
             }
 
-            if (_config.ShowTopBar)
-            {
-                InitTopBar();
-            }
-
-            if (_config.ShowDynamicIsland)
-            {
-                InitDynamicIsland();
-            }
-
             if (_config.ShowStageManager)
             {
                 InitStageManager();
@@ -448,10 +512,18 @@ namespace GlassDock
             {
                 MacExtras.ApplyMacCursors(true);
             }
+            else
+            {
+                MacExtras.ApplyMacCursors(false);
+            }
 
             if (_config.EnableDynamicWallpaper)
             {
-                ApplyTimeBasedWallpaper(false);
+                ApplyTimeBasedWallpaper();
+            }
+            else if (!string.IsNullOrEmpty(_config.CustomWallpaperPath) && File.Exists(_config.CustomWallpaperPath))
+            {
+                MacExtras.SetWallpaperPath(_config.CustomWallpaperPath);
             }
 
             if (_config.HideWindowsTaskbar)
@@ -467,12 +539,12 @@ namespace GlassDock
 
             try
             {
-                IntPtr hwnd = new WindowInteropHelper(this).Handle;
-                NativeMethods.ShowWindow(hwnd, NativeMethods.SW_SHOW);
-                NativeMethods.SetWindowPos(hwnd, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                if (_myHwnd == IntPtr.Zero) _myHwnd = new WindowInteropHelper(this).Handle;
+                NativeMethods.ShowWindow(_myHwnd, NativeMethods.SW_SHOW);
+                NativeMethods.SetWindowPos(_myHwnd, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
                     NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
                 string logFile = System.IO.Path.Combine(AppCatalog.AppDir, "glassdock.log");
-                File.AppendAllText(logFile, string.Format("{0:s} GlassDock v3 LOADED! Visible={1} Theme={2} FullscreenHide={3} Pos=({4},{5}) Slots={6}{7}",
+                File.AppendAllText(logFile, string.Format("{0:s} GlassDock v6 LOADED! Visible={1} Theme={2} FullscreenHide={3} Pos=({4},{5}) Slots={6}{7}",
                     DateTime.Now, IsVisible, _config.ThemeMode, _config.HideOnFullscreen, Left, Top, _slots.Count, Environment.NewLine));
             }
             catch { }
@@ -484,45 +556,6 @@ namespace GlassDock
             _pollTimer.Tick += delegate { PollRunningApps(); };
             _pollTimer.Start();
             PollRunningApps();
-        }
-
-        private void InitTopBar()
-        {
-            if (_topBar != null) return;
-            _topBar = new TopBarWindow();
-            _topBar.OnOpenLaunchpad = ToggleLaunchpad;
-            _topBar.OnToggleWindowsTaskbar = ToggleWindowsTaskbar;
-            _topBar.OnToggleAutoHideDock = ToggleAutoHideDock;
-            _topBar.OnToggleStartup = ToggleStartup;
-            _topBar.OnExitApp = delegate { Close(); };
-            _topBar.GetHideWindowsTaskbar = delegate { return _config.HideWindowsTaskbar; };
-            _topBar.GetAutoHideDock = delegate { return _config.AutoHideDock; };
-            _topBar.Show();
-        }
-
-        private void InitDynamicIsland()
-        {
-            if (_island != null) return;
-            _island = new DynamicIslandWindow();
-            _island.OnOpenSpotlight = ToggleLaunchpad;
-            _island.OnOpenControlCenter = ToggleControlCenter;
-            _island.OnToggleIslandOff = ToggleDynamicIsland;
-            _island.Show();
-        }
-
-        private void ToggleDynamicIsland()
-        {
-            _config.ShowDynamicIsland = !_config.ShowDynamicIsland;
-            if (_config.ShowDynamicIsland)
-            {
-                InitDynamicIsland();
-            }
-            else if (_island != null)
-            {
-                _island.Close();
-                _island = null;
-            }
-            AppCatalog.SaveConfig(_config);
         }
 
         private void InitStageManager()
@@ -539,13 +572,12 @@ namespace GlassDock
             if (_config.ShowStageManager)
             {
                 InitStageManager();
-                NotifyIsland("\uE737", "Stage Manager Açık", "Sol kenar uygulama kartları aktif", Color.FromRgb(94, 92, 230));
+                _stageManager.UpdateWindows(_lastRunning);
             }
             else if (_stageManager != null)
             {
                 _stageManager.Close();
                 _stageManager = null;
-                NotifyIsland("\uE737", "Stage Manager Kapatıldı", "İstediğiniz zaman sağ tıktan açabilirsiniz", Color.FromRgb(142, 142, 147));
             }
             AppCatalog.SaveConfig(_config);
         }
@@ -555,19 +587,11 @@ namespace GlassDock
             _config.EnableMacCursors = !_config.EnableMacCursors;
             MacExtras.ApplyMacCursors(_config.EnableMacCursors);
             AppCatalog.SaveConfig(_config);
-            NotifyIsland("\uE8B0",
-                _config.EnableMacCursors ? "macOS İmleç Aktif" : "Windows İmleç Geri Yüklendi",
-                _config.EnableMacCursors ? "Apple siyah-beyaz imleç uygulandı" : "Standart sistem imleci aktif",
-                Color.FromRgb(10, 132, 255));
         }
 
         private void HandleToggleDesktopIcons()
         {
-            bool visible = MacExtras.ToggleDesktopIcons();
-            NotifyIsland("\uE7F4",
-                visible ? "Masaüstü İkonları Gösterildi" : "Temiz Apple Masaüstü",
-                visible ? "Kısayollar tekrar görünür" : "Geri getirmek için Alt+H basın",
-                Color.FromRgb(48, 209, 88));
+            MacExtras.ToggleDesktopIcons();
         }
 
         private void ShowStandByClock()
@@ -583,75 +607,111 @@ namespace GlassDock
             _config.EnableDynamicWallpaper = !_config.EnableDynamicWallpaper;
             if (_config.EnableDynamicWallpaper)
             {
-                ApplyTimeBasedWallpaper(true);
+                _config.CustomWallpaperPath = "";
+                ApplyTimeBasedWallpaper();
             }
-            else
+            else if (!string.IsNullOrEmpty(_config.OriginalWallpaper) && File.Exists(_config.OriginalWallpaper))
             {
-                if (!string.IsNullOrEmpty(_config.OriginalWallpaper) && File.Exists(_config.OriginalWallpaper))
-                {
-                    MacExtras.SetWallpaperPath(_config.OriginalWallpaper);
-                }
-                NotifyIsland("\uEB9F", "Dinamik Duvar Kağıdı Kapalı", "Eski duvar kağıdınız geri yüklendi", Color.FromRgb(142, 142, 147));
+                MacExtras.SetWallpaperPath(_config.OriginalWallpaper);
             }
             AppCatalog.SaveConfig(_config);
         }
 
-        private void ApplyTimeBasedWallpaper(bool notify, string forcedSlot = null)
+        private void SelectCustomWallpaper(string filePath)
+        {
+            if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return;
+            EnsureOriginalWallpaperSaved();
+            _config.EnableDynamicWallpaper = false;
+            _config.CustomWallpaperPath = filePath;
+            AppCatalog.SaveConfig(_config);
+            MacExtras.SetWallpaperPath(filePath);
+        }
+
+        private void CycleNextWallpaper()
+        {
+            EnsureOriginalWallpaperSaved();
+            string cur = MacExtras.GetCurrentWallpaperPath();
+            string next = MacExtras.CycleNextWallpaper(cur);
+            if (!string.IsNullOrEmpty(next))
+            {
+                _config.EnableDynamicWallpaper = false;
+                _config.CustomWallpaperPath = next;
+                AppCatalog.SaveConfig(_config);
+            }
+        }
+
+        private void EnsureOriginalWallpaperSaved()
+        {
+            if (string.IsNullOrEmpty(_config.OriginalWallpaper))
+            {
+                string cur = MacExtras.GetCurrentWallpaperPath();
+                if (!string.IsNullOrEmpty(cur) && cur.IndexOf("GlassDock\\wallpapers", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    _config.OriginalWallpaper = cur;
+                    AppCatalog.SaveConfig(_config);
+                }
+            }
+        }
+
+        private void OpenSettings(string tab = "themes")
+        {
+            if (_launchpad.IsVisible) _launchpad.Hide();
+            if (_controlCenter.IsVisible) _controlCenter.Hide();
+            if (_windowPicker.IsVisible) _windowPicker.Hide();
+            if (_settingsWindow != null)
+            {
+                _settingsWindow.ShowSettings(_config, tab);
+            }
+        }
+
+        private void HandleConfigChangedFromSettings()
+        {
+            AppCatalog.SaveConfig(_config);
+            RebuildDockSlots();
+            ApplyThemeVisuals();
+            _lastBgW = 0;
+            SyncBackdrop();
+        }
+
+        private void ApplyTimeBasedWallpaper(string forcedSlot = null)
         {
             try
             {
-                if (string.IsNullOrEmpty(_config.OriginalWallpaper))
-                {
-                    string cur = MacExtras.GetCurrentWallpaperPath();
-                    if (!string.IsNullOrEmpty(cur) && cur.IndexOf("GlassDock\\wallpapers", StringComparison.OrdinalIgnoreCase) < 0)
-                    {
-                        _config.OriginalWallpaper = cur;
-                        AppCatalog.SaveConfig(_config);
-                    }
-                }
+                EnsureOriginalWallpaperSaved();
                 string slot = string.IsNullOrEmpty(forcedSlot) ? MacExtras.GetCurrentTimeSlot() : forcedSlot;
                 _lastWallpaperSlot = slot;
                 MacExtras.ApplyDynamicWallpaper(slot);
-                if (notify)
-                {
-                    NotifyIsland("\uEB9F", "macOS Duvar Kağıdı", MacExtras.GetTimeSlotTurkishName(slot) + " uygulandı", Color.FromRgb(255, 159, 10));
-                }
             }
             catch { }
-        }
-
-        private void NotifyIsland(string glyph, string title, string sub, Color accent)
-        {
-            if (_island != null)
-            {
-                _island.ShowSystemToast(glyph, title, sub, accent);
-            }
         }
 
         private void OnClosing(object sender, System.ComponentModel.CancelEventArgs e)
         {
             _isClosing = true;
+            SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
             CompositionTarget.Rendering -= OnRenderFrame;
             if (_pollTimer != null) _pollTimer.Stop();
 
             try
             {
-                IntPtr hwnd = new WindowInteropHelper(this).Handle;
-                NativeMethods.UnregisterHotKey(hwnd, HOTKEY_ID);
-                NativeMethods.UnregisterHotKey(hwnd, HOTKEY_STANDBY);
-                NativeMethods.UnregisterHotKey(hwnd, HOTKEY_DESKICONS);
+                if (_myHwnd == IntPtr.Zero) _myHwnd = new WindowInteropHelper(this).Handle;
+                NativeMethods.UnregisterHotKey(_myHwnd, HOTKEY_ID);
+                NativeMethods.UnregisterHotKey(_myHwnd, HOTKEY_STANDBY);
+                NativeMethods.UnregisterHotKey(_myHwnd, HOTKEY_DESKICONS);
             }
             catch { }
 
-            NativeMethods.SetWindowsTaskbarVisible(true);
+            if (_config.HideWindowsTaskbar)
+            {
+                NativeMethods.SetWindowsTaskbarVisible(true);
+            }
 
-            if (_topBar != null) try { _topBar.Close(); } catch { }
-            if (_island != null) try { _island.Close(); } catch { }
             if (_stageManager != null) try { _stageManager.Close(); } catch { }
             if (_standBy != null) try { _standBy.Close(); } catch { }
             if (_launchpad != null) try { _launchpad.Close(); } catch { }
             if (_controlCenter != null) try { _controlCenter.Close(); } catch { }
             if (_windowPicker != null) try { _windowPicker.Close(); } catch { }
+            if (_settingsWindow != null) try { _settingsWindow.Close(); } catch { }
             if (_backdrop != null) try { _backdrop.Close(); } catch { }
             if (_trayIcon != null)
             {
@@ -682,45 +742,46 @@ namespace GlassDock
 
         private void SyncBackdrop()
         {
-            if (_backdrop == null || _isClosing || _dockPill.ActualWidth <= 0) return;
+            if (_backdrop == null || _isClosing || _isStandByActive || _dockPill.ActualWidth <= 0) return;
 
-            if (_config.ThemeMode == "transparent" || _autoHideOffset > 65)
+            if (_config.ThemeMode == "transparent" || _autoHideOffset > 68)
             {
                 if (_backdrop.IsVisible) _backdrop.Hide();
                 return;
             }
-            else
+
+            if (!_backdrop.IsVisible)
             {
-                if (!_backdrop.IsVisible)
+                _backdrop.Show();
+                if (_myHwnd != IntPtr.Zero)
                 {
-                    _backdrop.Show();
-                    IntPtr myHwnd = new WindowInteropHelper(this).Handle;
-                    NativeMethods.SetWindowPos(myHwnd, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+                    NativeMethods.SetWindowPos(_myHwnd, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
                         NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
                 }
             }
 
             try
             {
-                Point pillPos = _dockPill.TranslatePoint(new Point(0, 0), this);
-                double targetLeft = Left + pillPos.X;
-                double targetTop = Top + pillPos.Y;
-                double targetW = _dockPill.ActualWidth;
-                double targetH = _dockPill.ActualHeight;
+                PresentationSource source = PresentationSource.FromVisual(this);
+                if (source == null || source.CompositionTarget == null) return;
+                Matrix toDevice = source.CompositionTarget.TransformToDevice;
 
-                if (Math.Abs(targetLeft - _lastBgLeft) > 0.5 ||
-                    Math.Abs(targetTop - _lastBgTop) > 0.5 ||
-                    Math.Abs(targetW - _lastBgW) > 0.5 ||
-                    Math.Abs(targetH - _lastBgH) > 0.5)
+                Point pillPos = _dockPill.TranslatePoint(new Point(0, 0), this);
+                Point topLeftPx = toDevice.Transform(new Point(Left + pillPos.X, Top + pillPos.Y));
+                Point botRightPx = toDevice.Transform(new Point(Left + pillPos.X + _dockPill.ActualWidth, Top + pillPos.Y + _dockPill.ActualHeight));
+
+                int pxX = (int)Math.Round(topLeftPx.X);
+                int pxY = (int)Math.Round(topLeftPx.Y);
+                int pxW = Math.Max(40, (int)Math.Round(botRightPx.X - topLeftPx.X));
+                int pxH = Math.Max(36, (int)Math.Round(botRightPx.Y - topLeftPx.Y));
+
+                if (pxX != _lastBgX || pxY != _lastBgY || pxW != _lastBgW || pxH != _lastBgH)
                 {
-                    _backdrop.Left = targetLeft;
-                    _backdrop.Top = targetTop;
-                    _backdrop.Width = targetW;
-                    _backdrop.Height = targetH;
-                    _lastBgLeft = targetLeft;
-                    _lastBgTop = targetTop;
-                    _lastBgW = targetW;
-                    _lastBgH = targetH;
+                    _backdrop.MoveResizeBehindAtomic(_myHwnd, pxX, pxY, pxW, pxH);
+                    _lastBgX = pxX;
+                    _lastBgY = pxY;
+                    _lastBgW = pxW;
+                    _lastBgH = pxH;
                 }
             }
             catch { }
@@ -729,11 +790,14 @@ namespace GlassDock
         private void SetupTrayIcon()
         {
             _trayIcon = new System.Windows.Forms.NotifyIcon();
-            _trayIcon.Text = "GlassDock v3 — Apple Masaüstü (Alt+Space)";
+            _trayIcon.Text = "GlassDock — Apple Masaüstü (Alt+Space)";
             _trayIcon.Icon = CreateTrayIconGraphic();
             _trayIcon.Visible = true;
 
             System.Windows.Forms.ContextMenuStrip menu = new System.Windows.Forms.ContextMenuStrip();
+            menu.Items.Add("Tema & Duvar Kağıdı Galerisi...", null, delegate { Dispatcher.Invoke(new Action(delegate { OpenSettings("themes"); })); });
+            menu.Items.Add("Sonraki Duvar Kağıdı", null, delegate { Dispatcher.Invoke(new Action(CycleNextWallpaper)); });
+            menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
             menu.Items.Add("Başlat / Spotlight (Alt+Space)", null, delegate { Dispatcher.Invoke(new Action(ToggleLaunchpad)); });
             menu.Items.Add("Kontrol Merkezi", null, delegate { Dispatcher.Invoke(new Action(ToggleControlCenter)); });
             menu.Items.Add(new System.Windows.Forms.ToolStripSeparator());
@@ -777,16 +841,36 @@ namespace GlassDock
                     }
                 }
                 IntPtr hIcon = bmp.GetHicon();
-                return (System.Drawing.Icon)System.Drawing.Icon.FromHandle(hIcon).Clone();
+                try
+                {
+                    return (System.Drawing.Icon)System.Drawing.Icon.FromHandle(hIcon).Clone();
+                }
+                finally
+                {
+                    NativeMethods.DestroyIcon(hIcon);
+                }
             }
+        }
+
+        private void AttachContextMenuTracking(ContextMenu cm)
+        {
+            cm.Opened += delegate { _openContextMenuCount++; };
+            cm.Closed += delegate { if (_openContextMenuCount > 0) _openContextMenuCount--; };
         }
 
         private ContextMenu BuildDockContextMenu()
         {
             ContextMenu cm = new ContextMenu();
+            AttachContextMenuTracking(cm);
+
             cm.Opened += delegate
             {
                 cm.Items.Clear();
+
+                cm.Items.Add(CreateMenuItem("Tema & Duvar Kağıdı Galerisi...", delegate { OpenSettings("themes"); }));
+                cm.Items.Add(CreateMenuItem("Sonraki Duvar Kağıdı", delegate { CycleNextWallpaper(); }));
+                cm.Items.Add(CreateMenuItem("GlassDock Ayarları...", delegate { OpenSettings("dock"); }));
+                cm.Items.Add(new Separator());
 
                 MenuItem miLaunch = new MenuItem { Header = "Başlat / Spotlight (Alt+Space)" };
                 miLaunch.Click += delegate { ToggleLaunchpad(); };
@@ -798,105 +882,68 @@ namespace GlassDock
 
                 cm.Items.Add(new Separator());
 
-                // Themes
+                // Submenu 1: Theme
                 string t = string.IsNullOrEmpty(_config.ThemeMode) ? "dark_glass" : _config.ThemeMode;
-                MenuItem miT1 = new MenuItem { Header = (t == "dark_glass" ? "✓ " : "   ") + "Tema: Koyu Liquid Glass" };
-                miT1.Click += delegate { SetTheme("dark_glass"); };
-                cm.Items.Add(miT1);
+                MenuItem subTheme = new MenuItem { Header = "Tema" };
+                subTheme.Items.Add(CreateMenuItem((t == "dark_glass" ? "✓ " : "   ") + "Koyu Liquid Glass", delegate { SetTheme("dark_glass"); }));
+                subTheme.Items.Add(CreateMenuItem((t == "light_glass" ? "✓ " : "   ") + "Açık Buzlu Cam", delegate { SetTheme("light_glass"); }));
+                subTheme.Items.Add(CreateMenuItem((t == "transparent" ? "✓ " : "   ") + "Komple Şeffaf (Kutusuz)", delegate { SetTheme("transparent"); }));
+                subTheme.Items.Add(CreateMenuItem((t == "neon_glow" ? "✓ " : "   ") + "Neon Parlak Kenar", delegate { SetTheme("neon_glow"); }));
+                cm.Items.Add(subTheme);
 
-                MenuItem miT2 = new MenuItem { Header = (t == "light_glass" ? "✓ " : "   ") + "Tema: Açık Buzlu Cam" };
-                miT2.Click += delegate { SetTheme("light_glass"); };
-                cm.Items.Add(miT2);
+                // Submenu 2: Size
+                MenuItem subSize = new MenuItem { Header = "İkon Boyutu" };
+                subSize.Items.Add(CreateMenuItem((_config.BaseIconSize <= 35 ? "✓ " : "   ") + "Küçük (34px)", delegate { SetIconSizePreset(34, 48); }));
+                subSize.Items.Add(CreateMenuItem((_config.BaseIconSize > 35 && _config.BaseIconSize <= 40 ? "✓ " : "   ") + "Orta (38px)", delegate { SetIconSizePreset(38, 54); }));
+                subSize.Items.Add(CreateMenuItem((_config.BaseIconSize > 40 ? "✓ " : "   ") + "Büyük (44px)", delegate { SetIconSizePreset(44, 62); }));
+                cm.Items.Add(subSize);
 
-                MenuItem miT3 = new MenuItem { Header = (t == "transparent" ? "✓ " : "   ") + "Tema: Komple Şeffaf (Kutusuz)" };
-                miT3.Click += delegate { SetTheme("transparent"); };
-                cm.Items.Add(miT3);
+                // Submenu 3: Behavior
+                MenuItem subBehavior = new MenuItem { Header = "Dock Davranışı" };
+                subBehavior.Items.Add(CreateMenuItem((_config.SmartDodgeWindows ? "✓ " : "   ") + "Akıllı Gizleme (Pencere Altında Çekil)", delegate
+                {
+                    _config.SmartDodgeWindows = !_config.SmartDodgeWindows;
+                    AppCatalog.SaveConfig(_config);
+                }));
+                subBehavior.Items.Add(CreateMenuItem((_config.HideOnFullscreen ? "✓ " : "   ") + "Tam Ekranda Gizle (Oyun/Video)", delegate
+                {
+                    _config.HideOnFullscreen = !_config.HideOnFullscreen;
+                    AppCatalog.SaveConfig(_config);
+                }));
+                subBehavior.Items.Add(CreateMenuItem((_config.AutoHideDock ? "✓ " : "   ") + "Her Zaman Otomatik Gizle", delegate { ToggleAutoHideDock(); }));
+                subBehavior.Items.Add(new Separator());
+                subBehavior.Items.Add(CreateMenuItem(_config.HideWindowsTaskbar ? "✓ Windows Görev Çubuğu Gizli" : "   Windows Görev Çubuğunu Gizle", delegate { ToggleWindowsTaskbar(); }));
+                cm.Items.Add(subBehavior);
 
-                MenuItem miT4 = new MenuItem { Header = (t == "neon_glow" ? "✓ " : "   ") + "Tema: Neon Parlak Kenar" };
-                miT4.Click += delegate { SetTheme("neon_glow"); };
-                cm.Items.Add(miT4);
-
-                cm.Items.Add(new Separator());
-
-                // Size presets
-                MenuItem miSizeSm = new MenuItem { Header = (_config.BaseIconSize <= 35 ? "✓ " : "   ") + "Boyut: Küçük (34px)" };
-                miSizeSm.Click += delegate { SetIconSizePreset(34, 48); };
-                cm.Items.Add(miSizeSm);
-
-                MenuItem miSizeMd = new MenuItem { Header = (_config.BaseIconSize > 35 && _config.BaseIconSize <= 40 ? "✓ " : "   ") + "Boyut: Orta (38px)" };
-                miSizeMd.Click += delegate { SetIconSizePreset(38, 54); };
-                cm.Items.Add(miSizeMd);
-
-                MenuItem miSizeLg = new MenuItem { Header = (_config.BaseIconSize > 40 ? "✓ " : "   ") + "Boyut: Büyük (44px)" };
-                miSizeLg.Click += delegate { SetIconSizePreset(44, 62); };
-                cm.Items.Add(miSizeLg);
-
-                cm.Items.Add(new Separator());
-
-                // Behavior toggles
-                MenuItem miDodge = new MenuItem { Header = (_config.SmartDodgeWindows ? "✓ " : "   ") + "Akıllı Gizleme (Pencere Açılınca Çekil)" };
-                miDodge.Click += delegate { _config.SmartDodgeWindows = !_config.SmartDodgeWindows; AppCatalog.SaveConfig(_config); };
-                cm.Items.Add(miDodge);
-
-                MenuItem miFs = new MenuItem { Header = (_config.HideOnFullscreen ? "✓ " : "   ") + "Tam Ekranda Otomatik Gizle (Oyun/Video)" };
-                miFs.Click += delegate { _config.HideOnFullscreen = !_config.HideOnFullscreen; AppCatalog.SaveConfig(_config); };
-                cm.Items.Add(miFs);
-
-                MenuItem miAutoHide = new MenuItem { Header = (_config.AutoHideDock ? "✓ " : "   ") + "Dock Her Zaman Otomatik Gizle" };
-                miAutoHide.Click += delegate { ToggleAutoHideDock(); };
-                cm.Items.Add(miAutoHide);
-
-                MenuItem miTaskbar = new MenuItem { Header = _config.HideWindowsTaskbar ? "✓ Tam Apple Modu (Windows Çubuğunu Geri Getir)" : "   Windows Görev Çubuğunu Gizle" };
-                miTaskbar.Click += delegate { ToggleWindowsTaskbar(); };
-                cm.Items.Add(miTaskbar);
-
-                MenuItem miTopBar = new MenuItem { Header = (_config.ShowTopBar ? "✓ " : "   ") + "Apple Üst Menü Çubuğu" };
-                miTopBar.Click += delegate { ToggleTopBar(); };
-                cm.Items.Add(miTopBar);
-
-                MenuItem miIsland = new MenuItem { Header = (_config.ShowDynamicIsland ? "✓ " : "   ") + "Dynamic Island (Üst Kapsül)" };
-                miIsland.Click += delegate { ToggleDynamicIsland(); };
-                cm.Items.Add(miIsland);
-
-                MenuItem miStage = new MenuItem { Header = (_config.ShowStageManager ? "✓ " : "   ") + "Stage Manager (Sol Kartlar)" };
-                miStage.Click += delegate { ToggleStageManager(); };
-                cm.Items.Add(miStage);
-
-                MenuItem miCursor = new MenuItem { Header = (_config.EnableMacCursors ? "✓ " : "   ") + "macOS İmleç Stili" };
-                miCursor.Click += delegate { ToggleMacCursors(); };
-                cm.Items.Add(miCursor);
-
-                MenuItem miWall = new MenuItem { Header = (_config.EnableDynamicWallpaper ? "✓ " : "   ") + "Dinamik Duvar Kağıdı (Saate Göre)" };
-                miWall.Click += delegate { ToggleDynamicWallpaper(); };
-                cm.Items.Add(miWall);
-
-                MenuItem miDesk = new MenuItem { Header = (MacExtras.AreDesktopIconsVisible() ? "   Masaüstü İkonlarını Gizle (Alt+H)" : "✓ Masaüstü İkonlarını Göster (Alt+H)") };
-                miDesk.Click += delegate { HandleToggleDesktopIcons(); };
-                cm.Items.Add(miDesk);
-
-                MenuItem miStandBy = new MenuItem { Header = "   StandBy Saat Ekranını Aç (Alt+S)" };
-                miStandBy.Click += delegate { ShowStandByClock(); };
-                cm.Items.Add(miStandBy);
-
-                MenuItem miIdle = new MenuItem { Header = (_config.StandByIdleMinutes > 0 ? "✓ " : "   ") + "5 Dk Boşta StandBy Saat" };
-                miIdle.Click += delegate
+                // Submenu 4: Extras
+                MenuItem subExtras = new MenuItem { Header = "Masaüstü & Araçlar" };
+                subExtras.Items.Add(CreateMenuItem((_config.ShowStageManager ? "✓ " : "   ") + "Stage Manager (Sol Kartlar)", delegate { ToggleStageManager(); }));
+                subExtras.Items.Add(CreateMenuItem((_config.EnableMacCursors ? "✓ " : "   ") + "macOS İmleç Stili", delegate { ToggleMacCursors(); }));
+                subExtras.Items.Add(CreateMenuItem((_config.EnableDynamicWallpaper ? "✓ " : "   ") + "Dinamik Duvar Kağıdı", delegate { ToggleDynamicWallpaper(); }));
+                subExtras.Items.Add(CreateMenuItem((MacExtras.AreDesktopIconsVisible() ? "   Masaüstü İkonlarını Gizle (Alt+H)" : "✓ Masaüstü İkonlarını Göster (Alt+H)"), delegate { HandleToggleDesktopIcons(); }));
+                subExtras.Items.Add(new Separator());
+                subExtras.Items.Add(CreateMenuItem("   StandBy Saat Ekranını Aç (Alt+S)", delegate { ShowStandByClock(); }));
+                subExtras.Items.Add(CreateMenuItem((_config.StandByIdleMinutes > 0 ? "✓ " : "   ") + "5 Dk Boşta StandBy Saat", delegate
                 {
                     _config.StandByIdleMinutes = _config.StandByIdleMinutes > 0 ? 0 : 5;
                     AppCatalog.SaveConfig(_config);
-                };
-                cm.Items.Add(miIdle);
-
-                MenuItem miStartup = new MenuItem { Header = (AppCatalog.IsStartupEnabled() ? "✓ " : "   ") + "Windows Başlangıcında Çalıştır" };
-                miStartup.Click += delegate { ToggleStartup(); };
-                cm.Items.Add(miStartup);
+                }));
+                subExtras.Items.Add(new Separator());
+                subExtras.Items.Add(CreateMenuItem((AppCatalog.IsStartupEnabled() ? "✓ " : "   ") + "Windows Başlangıcında Çalıştır", delegate { ToggleStartup(); }));
+                cm.Items.Add(subExtras);
 
                 cm.Items.Add(new Separator());
 
-                MenuItem miExit = new MenuItem { Header = "GlassDock'u Kapat" };
-                miExit.Click += delegate { Close(); };
-                cm.Items.Add(miExit);
+                cm.Items.Add(CreateMenuItem("GlassDock'u Kapat", delegate { Close(); }));
             };
             return cm;
+        }
+
+        private MenuItem CreateMenuItem(string header, Action onClick)
+        {
+            MenuItem mi = new MenuItem { Header = header };
+            mi.Click += delegate { onClick(); };
+            return mi;
         }
 
         private void SetTheme(string mode)
@@ -904,6 +951,8 @@ namespace GlassDock
             _config.ThemeMode = mode;
             AppCatalog.SaveConfig(_config);
             ApplyThemeVisuals();
+            _lastBgW = 0;
+            SyncBackdrop();
         }
 
         private void ToggleWindowsTaskbar()
@@ -912,22 +961,8 @@ namespace GlassDock
             NativeMethods.SetWindowsTaskbarVisible(!_config.HideWindowsTaskbar);
             AppCatalog.SaveConfig(_config);
             RepositionDock();
-        }
-
-        private void ToggleTopBar()
-        {
-            _config.ShowTopBar = !_config.ShowTopBar;
-            if (_config.ShowTopBar)
-            {
-                InitTopBar();
-            }
-            else if (_topBar != null)
-            {
-                _topBar.Close();
-                _topBar = null;
-            }
-            AppCatalog.SaveConfig(_config);
-            RebuildDockSlots();
+            _lastBgW = 0;
+            SyncBackdrop();
         }
 
         private void SetIconSizePreset(double baseSz, double maxSz)
@@ -937,6 +972,8 @@ namespace GlassDock
             _dockPill.Height = GetPillHeightForBaseSize(baseSz);
             AppCatalog.SaveConfig(_config);
             RebuildDockSlots();
+            _lastBgW = 0;
+            SyncBackdrop();
         }
 
         private void ToggleAutoHideDock()
@@ -1038,12 +1075,38 @@ namespace GlassDock
             RebuildDockSlots();
         }
 
+        private static string GetDynamicWindowKey(RunningWindowInfo rw)
+        {
+            if (string.Equals(rw.ProcessName, "applicationframehost", StringComparison.OrdinalIgnoreCase))
+            {
+                return "uwp:" + (rw.Title ?? "").Trim().ToLowerInvariant();
+            }
+            return (rw.ProcessName ?? "").ToLowerInvariant();
+        }
+
+        private static bool IsSettingsWindow(RunningWindowInfo rw)
+        {
+            if (string.Equals(rw.ProcessName, "systemsettings", StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(rw.ProcessName, "applicationframehost", StringComparison.OrdinalIgnoreCase))
+            {
+                string t = (rw.Title ?? "").Trim();
+                return t.Equals("Ayarlar", StringComparison.OrdinalIgnoreCase) || t.Equals("Settings", StringComparison.OrdinalIgnoreCase);
+            }
+            return false;
+        }
+
         private void RebuildDockSlots()
         {
+            Dictionary<string, double> prevSizes = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+            foreach (DockSlot existing in _slots)
+            {
+                if (!string.IsNullOrEmpty(existing.Id)) prevSizes[existing.Id] = existing.CurrentSize;
+            }
+
             _dockPanel.Children.Clear();
             _slots.Clear();
 
-            // 1. Apple Launchpad / Start Button
+            // 1. Apple Launchpad / Spotlight Button
             DockSlot launchSlot = CreateSlot(
                 "sys_launchpad", "Başlat / Spotlight (Alt+Space)", null, null, null, "launchpad",
                 BuildLaunchpadVectorIcon());
@@ -1062,17 +1125,19 @@ namespace GlassDock
                 AddSlotToPanel(slot);
             }
 
-            // 3. Dynamic Open Apps (not pinned)
+            // 3. Dynamic Open Apps (not pinned, including UWP apps with real icons)
             List<RunningWindowInfo> unpinnedRunning = new List<RunningWindowInfo>();
             HashSet<string> seenRunning = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (RunningWindowInfo rw in _lastRunning)
             {
                 if (string.IsNullOrEmpty(rw.ProcessName)) continue;
                 if (pinnedProcs.Contains(rw.ProcessName)) continue;
-                if (rw.ProcessName == "applicationframehost") continue;
-                if (seenRunning.Contains(rw.ProcessName)) continue;
+                if (IsSettingsWindow(rw)) continue;
 
-                seenRunning.Add(rw.ProcessName);
+                string key = GetDynamicWindowKey(rw);
+                if (seenRunning.Contains(key)) continue;
+
+                seenRunning.Add(key);
                 unpinnedRunning.Add(rw);
             }
 
@@ -1081,19 +1146,24 @@ namespace GlassDock
                 AddDivider();
                 foreach (RunningWindowInfo rw in unpinnedRunning)
                 {
-                    string displayName = System.IO.Path.GetFileNameWithoutExtension(rw.ExePath);
-                    if (displayName.Length > 1) displayName = char.ToUpper(displayName[0]) + displayName.Substring(1);
-                    UIElement visual = BuildFileIconVisual(rw.ExePath, displayName);
+                    bool isUwp = rw.IsUwp;
+                    string displayName = isUwp ? rw.Title : System.IO.Path.GetFileNameWithoutExtension(rw.ExePath);
+                    if (!isUwp && displayName.Length > 1) displayName = char.ToUpper(displayName[0]) + displayName.Substring(1);
+                    if (displayName.Length > 24) displayName = displayName.Substring(0, 24) + "...";
+
+                    UIElement visual = BuildRunningWindowIconVisual(rw, displayName);
+                    string matchKey = isUwp ? GetDynamicWindowKey(rw) : rw.ProcessName;
+                    string launchTarget = (isUwp && rw.ExePath != null && rw.ExePath.EndsWith("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase)) ? null : rw.ExePath;
                     DockSlot slot = CreateSlot(
-                        "run_" + rw.ProcessName, displayName, rw.ExePath, null, rw.ProcessName, "running", visual);
+                        "run_" + matchKey, displayName, launchTarget, null, matchKey, "running", visual);
                     AddSlotToPanel(slot);
                 }
             }
 
-            // 4. Right System Section (Settings + Trash + Control Center + Mini Clock)
+            // 4. Right System Section (Themes/Settings + Trash + Control Center + Optional Mini Clock)
             AddDivider();
             DockSlot settingsSlot = CreateSlot(
-                "sys_settings", "Ayarlar", "ms-settings:", null, "systemsettings", "settings",
+                "sys_settings", "Tema & Ayarlar", null, null, null, "glasssettings",
                 BuildSettingsVectorIcon());
             AddSlotToPanel(settingsSlot);
 
@@ -1107,14 +1177,62 @@ namespace GlassDock
                 BuildControlCenterVectorIcon());
             AddSlotToPanel(ctrlSlot);
 
-            if (!_config.ShowTopBar)
+            if (_config.ShowMiniClock)
             {
                 AddDivider();
                 _dockPanel.Children.Add(BuildMiniClockWidget());
             }
+            else
+            {
+                _dockClockTime = null;
+                _dockClockDate = null;
+            }
+
+            foreach (DockSlot s in _slots)
+            {
+                double savedSz;
+                if (prevSizes.TryGetValue(s.Id, out savedSz) && savedSz >= _config.BaseIconSize && savedSz <= _config.MaxIconSize)
+                {
+                    s.CurrentSize = savedSz;
+                    s.IconBox.Width = savedSz;
+                    s.IconBox.Height = savedSz;
+                }
+            }
 
             UpdateRunningIndicators();
             ApplyThemeVisuals();
+            _lastBgW = 0;
+        }
+
+        private UIElement BuildRunningWindowIconVisual(RunningWindowInfo rw, string fallbackName)
+        {
+            ImageSource src = null;
+            if (!string.IsNullOrEmpty(rw.ExePath) && !rw.ExePath.EndsWith("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!_iconCache.TryGetValue(rw.ExePath, out src))
+                {
+                    src = NativeMethods.ExtractHighResIcon(rw.ExePath);
+                    if (src != null) _iconCache[rw.ExePath] = src;
+                }
+            }
+            if (src == null && rw.Handle != IntPtr.Zero)
+            {
+                string hwndKey = "uwp_icon:" + GetDynamicWindowKey(rw);
+                if (!_iconCache.TryGetValue(hwndKey, out src))
+                {
+                    src = NativeMethods.ExtractWindowIcon(rw.Handle);
+                    if (src != null) _iconCache[hwndKey] = src;
+                }
+            }
+            if (src != null)
+            {
+                Image img = new Image();
+                img.Source = src;
+                img.Stretch = Stretch.Uniform;
+                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                return img;
+            }
+            return BuildFallbackIcon(fallbackName);
         }
 
         private UIElement BuildMiniClockWidget()
@@ -1129,27 +1247,29 @@ namespace GlassDock
             b.ToolTip = "Kontrol Merkezi";
 
             StackPanel sp = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+            DropShadowEffect textShadow = new DropShadowEffect { Color = Colors.Black, BlurRadius = 5, ShadowDepth = 1, Opacity = 0.65 };
+
             _dockClockTime = new TextBlock();
             _dockClockTime.Text = DateTime.Now.ToString("HH:mm");
             _dockClockTime.FontFamily = new FontFamily("Segoe UI Semibold");
             _dockClockTime.FontSize = 12.5;
             _dockClockTime.Foreground = Brushes.White;
             _dockClockTime.HorizontalAlignment = HorizontalAlignment.Center;
-            _dockClockTime.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 6, ShadowDepth = 1, Opacity = 0.85 };
+            _dockClockTime.Effect = textShadow;
 
             _dockClockDate = new TextBlock();
             _dockClockDate.Text = DateTime.Now.ToString("dd MMM");
             _dockClockDate.FontFamily = new FontFamily("Segoe UI");
             _dockClockDate.FontSize = 10;
-            _dockClockDate.Foreground = new SolidColorBrush(Color.FromArgb(220, 255, 255, 255));
+            _dockClockDate.Foreground = new SolidColorBrush(Color.FromArgb(210, 255, 255, 255));
             _dockClockDate.HorizontalAlignment = HorizontalAlignment.Center;
-            _dockClockDate.Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 5, ShadowDepth = 1, Opacity = 0.85 };
+            _dockClockDate.Effect = textShadow;
 
             sp.Children.Add(_dockClockTime);
             sp.Children.Add(_dockClockDate);
             b.Child = sp;
 
-            b.MouseEnter += delegate { b.Background = new SolidColorBrush(Color.FromArgb(30, 255, 255, 255)); };
+            b.MouseEnter += delegate { b.Background = new SolidColorBrush(Color.FromArgb(34, 255, 255, 255)); };
             b.MouseLeave += delegate { b.Background = Brushes.Transparent; };
             b.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
             {
@@ -1209,13 +1329,13 @@ namespace GlassDock
             iconBox.Effect = new DropShadowEffect
             {
                 Color = Colors.Black,
-                BlurRadius = 9,
-                ShadowDepth = 2,
+                BlurRadius = 10,
+                ShadowDepth = 2.5,
                 Opacity = 0.45
             };
 
             Border dot = new Border();
-            dot.Width = 4;
+            dot.Width = 5;
             dot.Height = 4;
             dot.CornerRadius = new CornerRadius(2);
             dot.Margin = new Thickness(0, 3, 0, 0);
@@ -1231,26 +1351,25 @@ namespace GlassDock
             slot.IconBox = iconBox;
             slot.RunningDot = dot;
 
-            // Drag-to-reorder support for pinned icons
+            // Smooth Drag-to-Reorder support for pinned icons (guarded so dragging never triggers app launch!)
             if (kind == "pinned")
             {
                 container.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
                 {
                     _dragSlot = slot;
+                    _didDragReorder = false;
                     _dragStartPoint = e.GetPosition(this);
-                    _didReorderDrag = false;
                 };
                 container.MouseMove += delegate(object s, MouseEventArgs e)
                 {
                     if (_dragSlot == slot && e.LeftButton == MouseButtonState.Pressed)
                     {
                         double dx = e.GetPosition(this).X - _dragStartPoint.X;
-                        if (Math.Abs(dx) > 28)
+                        if (Math.Abs(dx) > 26)
                         {
-                            _didReorderDrag = true;
-                            _dragStartPoint = e.GetPosition(this);
-                            MovePinnedApp(slot.Name, dx > 0 ? 1 : -1);
                             _dragSlot = null;
+                            _didDragReorder = true;
+                            MovePinnedApp(slot.Name, dx > 0 ? 1 : -1);
                         }
                     }
                 };
@@ -1260,9 +1379,9 @@ namespace GlassDock
             {
                 e.Handled = true;
                 _dragSlot = null;
-                if (_didReorderDrag)
+                if (_didDragReorder)
                 {
-                    _didReorderDrag = false;
+                    _didDragReorder = false;
                     return;
                 }
                 HandleSlotClick(slot);
@@ -1280,70 +1399,71 @@ namespace GlassDock
             }
 
             ContextMenu cm = new ContextMenu();
+            AttachContextMenuTracking(cm);
+
             cm.Opened += delegate
             {
                 cm.Items.Clear();
 
-                if (slot.Kind == "trash")
+                if (slot.Kind == "glasssettings")
                 {
-                    MenuItem miOpenT = new MenuItem { Header = "Çöp Kutusunu Aç" };
-                    miOpenT.Click += delegate { AppCatalog.LaunchItem("shell:RecycleBinFolder", null); };
-                    MenuItem miEmptyT = new MenuItem { Header = "Çöp Kutusunu Boşalt" };
-                    miEmptyT.Click += delegate { NativeMethods.SHEmptyRecycleBin(IntPtr.Zero, null, 0); };
-                    cm.Items.Add(miOpenT);
-                    cm.Items.Add(miEmptyT);
+                    cm.Items.Add(CreateMenuItem("Tema & Duvar Kağıdı Galerisi", delegate { OpenSettings("themes"); }));
+                    cm.Items.Add(CreateMenuItem("Dock Ayarları", delegate { OpenSettings("dock"); }));
+                    cm.Items.Add(CreateMenuItem("Sonraki Duvar Kağıdı", delegate { CycleNextWallpaper(); }));
+                    cm.Items.Add(new Separator());
+                    cm.Items.Add(CreateMenuItem("Windows Sistem Ayarları", delegate { AppCatalog.LaunchItem("ms-settings:", null); }));
                     return;
                 }
 
-                // Multi-window picker entries if app has open windows
+                if (slot.Kind == "trash")
+                {
+                    cm.Items.Add(CreateMenuItem("Çöp Kutusunu Aç", delegate { AppCatalog.LaunchItem("shell:RecycleBinFolder", null); }));
+                    cm.Items.Add(CreateMenuItem("Çöp Kutusunu Boşalt", delegate { NativeMethods.SHEmptyRecycleBin(IntPtr.Zero, null, 0); }));
+                    return;
+                }
+
                 if (slot.OpenWindows != null && slot.OpenWindows.Count > 0)
                 {
                     foreach (RunningWindowInfo rw in slot.OpenWindows)
                     {
                         RunningWindowInfo win = rw;
                         string lbl = win.Title.Length > 34 ? win.Title.Substring(0, 34) + "..." : win.Title;
-                        MenuItem miW = new MenuItem { Header = "▸ " + lbl };
-                        miW.Click += delegate { NativeMethods.FocusOrToggleWindow(win.Handle); };
-                        cm.Items.Add(miW);
+                        cm.Items.Add(CreateMenuItem("▸ " + lbl, delegate { NativeMethods.FocusWindow(win.Handle); }));
                     }
                     cm.Items.Add(new Separator());
                 }
 
-                MenuItem miNew = new MenuItem { Header = "Yeni Pencere Aç" };
-                miNew.Click += delegate { AppCatalog.LaunchItem(slot.LaunchPath, slot.Arguments); };
-                cm.Items.Add(miNew);
+                if (!string.IsNullOrEmpty(slot.LaunchPath))
+                {
+                    cm.Items.Add(CreateMenuItem("Yeni Pencere Aç", delegate { AppCatalog.LaunchItem(slot.LaunchPath, slot.Arguments); }));
+                }
 
                 if (slot.OpenWindows != null && slot.OpenWindows.Count == 1)
                 {
                     IntPtr hClose = slot.OpenWindows[0].Handle;
-                    MenuItem miCloseW = new MenuItem { Header = "Pencereyi Kapat" };
-                    miCloseW.Click += delegate { NativeMethods.CloseWindowGraceful(hClose); };
-                    cm.Items.Add(miCloseW);
+                    cm.Items.Add(CreateMenuItem("Pencereyi Kapat", delegate { NativeMethods.CloseWindowGraceful(hClose); }));
+                }
+                else if (slot.OpenWindows != null && slot.OpenWindows.Count > 1)
+                {
+                    List<IntPtr> handles = slot.OpenWindows.Select(delegate(RunningWindowInfo w) { return w.Handle; }).ToList();
+                    cm.Items.Add(CreateMenuItem("Tüm Pencereleri Kapat", delegate
+                    {
+                        foreach (IntPtr h in handles) NativeMethods.CloseWindowGraceful(h);
+                    }));
                 }
 
                 if (slot.Kind == "pinned")
                 {
                     cm.Items.Add(new Separator());
-
-                    MenuItem miLeft = new MenuItem { Header = "◀ Sola Taşı" };
-                    miLeft.Click += delegate { MovePinnedApp(slot.Name, -1); };
-                    cm.Items.Add(miLeft);
-
-                    MenuItem miRight = new MenuItem { Header = "▶ Sağa Taşı" };
-                    miRight.Click += delegate { MovePinnedApp(slot.Name, 1); };
-                    cm.Items.Add(miRight);
-
+                    cm.Items.Add(CreateMenuItem("◀ Sola Taşı", delegate { MovePinnedApp(slot.Name, -1); }));
+                    cm.Items.Add(CreateMenuItem("▶ Sağa Taşı", delegate { MovePinnedApp(slot.Name, 1); }));
                     cm.Items.Add(new Separator());
-
-                    MenuItem miUnpin = new MenuItem { Header = "Dock'tan Kaldır" };
-                    miUnpin.Click += delegate { UnpinApp(slot.Name); };
-                    cm.Items.Add(miUnpin);
+                    cm.Items.Add(CreateMenuItem("Dock'tan Kaldır", delegate { UnpinApp(slot.Name); }));
                 }
-                else if (slot.Kind == "running")
+                else if (slot.Kind == "running" && !string.IsNullOrEmpty(slot.LaunchPath))
                 {
                     cm.Items.Add(new Separator());
-                    MenuItem miPin = new MenuItem { Header = "Dock'a Sabitle" };
-                    miPin.Click += delegate
+                    cm.Items.Add(CreateMenuItem("Dock'a Sabitle", delegate
                     {
                         _config.PinnedApps.Add(new DockItemConfig
                         {
@@ -1355,8 +1475,7 @@ namespace GlassDock
                         });
                         AppCatalog.SaveConfig(_config);
                         RebuildDockSlots();
-                    };
-                    cm.Items.Add(miPin);
+                    }));
                 }
             };
             return cm;
@@ -1378,21 +1497,44 @@ namespace GlassDock
                 return;
             }
 
+            if (_launchpad.IsVisible) _launchpad.Hide();
+            if (_controlCenter.IsVisible) _controlCenter.Hide();
+
             if (slot.Kind == "trash")
             {
+                if (_windowPicker.IsVisible) _windowPicker.Hide();
                 AppCatalog.LaunchItem("shell:RecycleBinFolder", null);
+                return;
+            }
+
+            if (slot.Kind == "glasssettings")
+            {
+                OpenSettings("themes");
                 return;
             }
 
             if (slot.Kind == "settings")
             {
-                AppCatalog.LaunchItem("ms-settings:", null);
+                if (_windowPicker.IsVisible) _windowPicker.Hide();
+                if (slot.IsRunning && slot.ActiveHwnd != IntPtr.Zero)
+                {
+                    NativeMethods.FocusOrToggleWindow(slot.ActiveHwnd);
+                }
+                else
+                {
+                    AppCatalog.LaunchItem("ms-settings:", null);
+                }
                 return;
             }
 
-            // If 2+ windows open for this app -> show Apple-style Glass Window Picker!
+            // If 2+ windows open for this app -> toggle Apple-style Glass Window Picker!
             if (slot.OpenWindows != null && slot.OpenWindows.Count > 1)
             {
+                if (_windowPicker.IsVisible && string.Equals(_windowPicker.CurrentAppName, slot.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    _windowPicker.Hide();
+                    return;
+                }
                 Point iconCenter = slot.IconBox.TranslatePoint(new Point(slot.IconBox.ActualWidth / 2.0, 0), this);
                 double dockTopY = Top + Height - (_dockPill.Height + 12);
                 _windowPicker.ShowForApp(slot.Name, slot.OpenWindows, Left + iconCenter.X, dockTopY, delegate
@@ -1401,6 +1543,8 @@ namespace GlassDock
                 });
                 return;
             }
+
+            if (_windowPicker.IsVisible) _windowPicker.Hide();
 
             if (slot.IsRunning && slot.ActiveHwnd != IntPtr.Zero)
             {
@@ -1415,8 +1559,8 @@ namespace GlassDock
         private void PlayBounce(DockSlot slot)
         {
             DoubleAnimationUsingKeyFrames anim = new DoubleAnimationUsingKeyFrames();
-            anim.KeyFrames.Add(new EasingDoubleKeyFrame(-12, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(110)), new CubicEase { EasingMode = EasingMode.EaseOut }));
-            anim.KeyFrames.Add(new EasingDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(240)), new BounceEase { Bounces = 1, Bounciness = 2.5 }));
+            anim.KeyFrames.Add(new EasingDoubleKeyFrame(-11, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(100)), new CubicEase { EasingMode = EasingMode.EaseOut }));
+            anim.KeyFrames.Add(new EasingDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(220)), new BounceEase { Bounces = 1, Bounciness = 2.4 }));
             slot.BounceTransform.BeginAnimation(TranslateTransform.YProperty, anim);
         }
 
@@ -1430,23 +1574,30 @@ namespace GlassDock
                 NativeMethods.EnsureWindowsTaskbarHidden();
             }
 
+            // Responsive context detection every 220ms
+            _isFullscreenActive = _config.HideOnFullscreen && NativeMethods.IsForegroundWindowFullscreen(_myPid);
+            _isWindowDodging = _config.SmartDodgeWindows && NativeMethods.IsForegroundWindowOverlappingBottom(_myPid, 72);
+            _isLeftOverlapped = NativeMethods.IsForegroundWindowOverlappingLeft(_myPid, 172);
+
+            if (_stageManager != null)
+            {
+                _stageManager.SetHiddenStates(_isFullscreenActive || _isStandByActive, _isLeftOverlapped);
+            }
+
+            IntPtr fgNow = NativeMethods.GetForegroundWindow();
+            if (fgNow != _lastForegroundHwnd)
+            {
+                _lastForegroundHwnd = fgNow;
+                UpdateRunningIndicators();
+            }
+
+            // Window enumeration & clock update every ~660ms
             if (_pollTick % 3 != 1) return;
 
             if (_dockClockTime != null) _dockClockTime.Text = DateTime.Now.ToString("HH:mm");
             if (_dockClockDate != null) _dockClockDate.Text = DateTime.Now.ToString("dd MMM");
 
-            _isFullscreenActive = _config.HideOnFullscreen && NativeMethods.IsForegroundWindowFullscreen(_myPid);
-            _isWindowDodging = _config.SmartDodgeWindows && NativeMethods.IsForegroundWindowOverlappingBottom(_myPid, 72);
-            if (_island != null)
-            {
-                _island.SetFullscreenHidden(_isFullscreenActive);
-            }
-            if (_stageManager != null)
-            {
-                _stageManager.SetHiddenStates(_isFullscreenActive, _isWindowDodging);
-            }
-
-            // Periodic checks (time-of-day dynamic wallpaper & 5-min idle StandBy clock)
+            // Periodic checks (dynamic wallpaper & idle StandBy clock)
             if (_pollTick % 25 == 1)
             {
                 if (_config.EnableDynamicWallpaper)
@@ -1454,10 +1605,10 @@ namespace GlassDock
                     string slot = MacExtras.GetCurrentTimeSlot();
                     if (slot != _lastWallpaperSlot)
                     {
-                        ApplyTimeBasedWallpaper(true, slot);
+                        ApplyTimeBasedWallpaper(slot);
                     }
                 }
-                if (_config.StandByIdleMinutes > 0 && !_isFullscreenActive && _standBy != null && !_standBy.IsVisible)
+                if (_config.StandByIdleMinutes > 0 && !_isFullscreenActive && !_isStandByActive && _standBy != null && !_standBy.IsVisible)
                 {
                     if (MacExtras.GetIdleSeconds() >= _config.StandByIdleMinutes * 60)
                     {
@@ -1479,15 +1630,15 @@ namespace GlassDock
             }
 
             List<string> oldDyn = _lastRunning
-                .Where(delegate(RunningWindowInfo r) { return !pinnedProcs.Contains(r.ProcessName) && r.ProcessName != "applicationframehost"; })
-                .Select(delegate(RunningWindowInfo r) { return r.ProcessName; })
+                .Where(delegate(RunningWindowInfo r) { return !pinnedProcs.Contains(r.ProcessName) && !IsSettingsWindow(r); })
+                .Select(delegate(RunningWindowInfo r) { return GetDynamicWindowKey(r); })
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(delegate(string s) { return s; })
                 .ToList();
 
             List<string> newDyn = current
-                .Where(delegate(RunningWindowInfo r) { return !pinnedProcs.Contains(r.ProcessName) && r.ProcessName != "applicationframehost"; })
-                .Select(delegate(RunningWindowInfo r) { return r.ProcessName; })
+                .Where(delegate(RunningWindowInfo r) { return !pinnedProcs.Contains(r.ProcessName) && !IsSettingsWindow(r); })
+                .Select(delegate(RunningWindowInfo r) { return GetDynamicWindowKey(r); })
                 .Distinct(StringComparer.OrdinalIgnoreCase)
                 .OrderBy(delegate(string s) { return s; })
                 .ToList();
@@ -1506,38 +1657,59 @@ namespace GlassDock
 
         private void UpdateRunningIndicators()
         {
+            IntPtr fg = NativeMethods.GetForegroundWindow();
+            bool isLightTheme = string.Equals(_config.ThemeMode, "light_glass", StringComparison.OrdinalIgnoreCase);
+
             foreach (DockSlot slot in _slots)
             {
-                if (slot.Kind == "launchpad" || slot.Kind == "trash" || slot.Kind == "controlcenter") continue;
+                if (slot.Kind == "launchpad" || slot.Kind == "trash" || slot.Kind == "controlcenter" || slot.Kind == "glasssettings") continue;
                 if (string.IsNullOrEmpty(slot.ProcessMatch)) continue;
 
-                List<RunningWindowInfo> matches = _lastRunning.Where(delegate(RunningWindowInfo rw)
+                List<RunningWindowInfo> matches;
+                if (slot.Kind == "settings")
                 {
-                    return string.Equals(rw.ProcessName, slot.ProcessMatch, StringComparison.OrdinalIgnoreCase);
-                }).ToList();
+                    matches = _lastRunning.Where(IsSettingsWindow).ToList();
+                }
+                else if (slot.ProcessMatch.StartsWith("uwp:", StringComparison.OrdinalIgnoreCase))
+                {
+                    matches = _lastRunning.Where(delegate(RunningWindowInfo rw)
+                    {
+                        return string.Equals(GetDynamicWindowKey(rw), slot.ProcessMatch, StringComparison.OrdinalIgnoreCase);
+                    }).ToList();
+                }
+                else
+                {
+                    matches = _lastRunning.Where(delegate(RunningWindowInfo rw)
+                    {
+                        return string.Equals(rw.ProcessName, slot.ProcessMatch, StringComparison.OrdinalIgnoreCase);
+                    }).ToList();
+                }
 
                 slot.OpenWindows = matches;
                 if (matches.Count > 0)
                 {
+                    bool isFocused = matches.Any(delegate(RunningWindowInfo w) { return w.Handle == fg; });
                     slot.IsRunning = true;
                     slot.ActiveHwnd = matches[0].Handle;
                     slot.RunningDot.Opacity = 1.0;
-                    // Sleek wider pill dot when 2+ windows are open!
-                    slot.RunningDot.Width = matches.Count > 1 ? 11 : 4;
+                    slot.RunningDot.Width = isFocused ? 14 : (matches.Count > 1 ? 10 : 5);
+                    slot.RunningDot.Background = isFocused
+                        ? new SolidColorBrush(Color.FromRgb(10, 132, 255))
+                        : (isLightTheme ? new SolidColorBrush(Color.FromArgb(220, 32, 36, 46)) : new SolidColorBrush(Color.FromArgb(235, 255, 255, 255)));
                 }
                 else
                 {
                     slot.IsRunning = false;
                     slot.ActiveHwnd = IntPtr.Zero;
                     slot.RunningDot.Opacity = 0.0;
-                    slot.RunningDot.Width = 4;
+                    slot.RunningDot.Width = 5;
                 }
             }
         }
 
         private void OnRenderFrame(object sender, EventArgs e)
         {
-            if (_slots.Count == 0 || !IsLoaded) return;
+            if (_slots.Count == 0 || !IsLoaded || _isStandByActive) return;
 
             PresentationSource source = PresentationSource.FromVisual(this);
             if (source == null || source.CompositionTarget == null) return;
@@ -1548,22 +1720,25 @@ namespace GlassDock
             Point mouseDip = source.CompositionTarget.TransformFromDevice.Transform(new Point(pt.X, pt.Y));
             Point localMouse = new Point(mouseDip.X - Left, mouseDip.Y - Top);
 
+            double screenW = SystemParameters.PrimaryScreenWidth;
             double screenH = SystemParameters.PrimaryScreenHeight;
-            bool atBottomEdge = mouseDip.Y >= screenH - 3;
-            bool anyPopupOpen = _launchpad.IsVisible || _controlCenter.IsVisible || _windowPicker.IsVisible;
+            bool onPrimaryX = (mouseDip.X >= 0 && mouseDip.X <= screenW);
+            bool atBottomEdge = onPrimaryX && mouseDip.Y >= screenH - 5;
+            bool anyPopupOpen = _launchpad.IsVisible || _controlCenter.IsVisible || _windowPicker.IsVisible ||
+                                (_settingsWindow != null && _settingsWindow.IsVisible) || _openContextMenuCount > 0;
 
             bool nearDock = false;
             if (_dockPill.ActualWidth > 0)
             {
                 Point pillPos = _dockPill.TranslatePoint(new Point(0, 0), this);
-                if (localMouse.X >= pillPos.X - 30 && localMouse.X <= pillPos.X + _dockPill.ActualWidth + 30 &&
-                    localMouse.Y >= pillPos.Y - 38 && localMouse.Y <= Height + 6)
+                if (localMouse.X >= pillPos.X - 28 && localMouse.X <= pillPos.X + _dockPill.ActualWidth + 28 &&
+                    localMouse.Y >= pillPos.Y - 36 && localMouse.Y <= Height + 6)
                 {
                     nearDock = true;
                 }
             }
 
-            // macOS-style 300ms bottom-edge dwell trigger (prevents accidental popups!)
+            // Crisp 110ms bottom-edge reveal trigger (responsive yet avoids accidental pops)
             bool wantHiddenByContext = (_config.AutoHideDock || _isFullscreenActive || _isWindowDodging) && !anyPopupOpen;
             if (!wantHiddenByContext)
             {
@@ -1578,7 +1753,7 @@ namespace GlassDock
                     {
                         _bottomEdgeHoverSince = DateTime.UtcNow;
                     }
-                    else if ((DateTime.UtcNow - _bottomEdgeHoverSince).TotalMilliseconds >= 300.0)
+                    else if ((DateTime.UtcNow - _bottomEdgeHoverSince).TotalMilliseconds >= 110.0)
                     {
                         _dockRevealed = true;
                     }
@@ -1597,11 +1772,11 @@ namespace GlassDock
                 }
             }
 
-            double targetHide = _dockRevealed ? 0.0 : 84.0;
+            double targetHide = _dockRevealed ? 0.0 : 96.0;
             double hideDiff = targetHide - _autoHideOffset;
-            if (Math.Abs(hideDiff) > 0.2)
+            if (Math.Abs(hideDiff) > 0.25)
             {
-                _autoHideOffset += hideDiff * 0.18;
+                _autoHideOffset += hideDiff * 0.22;
                 _dockHideTransform.Y = _autoHideOffset;
             }
             else if (_autoHideOffset != targetHide)
@@ -1610,15 +1785,23 @@ namespace GlassDock
                 _dockHideTransform.Y = _autoHideOffset;
             }
 
+            // Make dock strictly click-through when fully hidden so it never blocks bottom UI of apps
+            bool shouldClickThrough = (_autoHideOffset >= 84.0);
+            if (shouldClickThrough != _isClickThrough && _myHwnd != IntPtr.Zero)
+            {
+                _isClickThrough = shouldClickThrough;
+                NativeMethods.SetClickThrough(_myHwnd, shouldClickThrough);
+            }
+
             double baseSize = _config.BaseIconSize;
             double maxSize = _config.MaxIconSize;
-            double radius = 112.0;
+            double radius = 108.0;
             DockSlot hoveredSlot = null;
             double minDist = double.MaxValue;
 
             foreach (DockSlot slot in _slots)
             {
-                if (nearDock && _autoHideOffset < 8)
+                if (nearDock && _autoHideOffset < 8 && !anyPopupOpen)
                 {
                     Point slotPos = slot.IconBox.TranslatePoint(new Point(slot.IconBox.ActualWidth / 2.0, slot.IconBox.ActualHeight / 2.0), this);
                     double dx = Math.Abs(localMouse.X - slotPos.X);
@@ -1631,7 +1814,7 @@ namespace GlassDock
                         }
                     }
 
-                    if (dx < radius)
+                    if (_config.MagnificationEnabled && dx < radius)
                     {
                         double factor = 0.5 * (1.0 + Math.Cos(Math.PI * dx / radius));
                         slot.TargetSize = baseSize + (maxSize - baseSize) * factor;
@@ -1647,9 +1830,9 @@ namespace GlassDock
                 }
 
                 double diff = slot.TargetSize - slot.CurrentSize;
-                if (Math.Abs(diff) > 0.12)
+                if (Math.Abs(diff) > 0.15)
                 {
-                    slot.CurrentSize += diff * 0.24;
+                    slot.CurrentSize += diff * 0.25;
                     slot.IconBox.Width = slot.CurrentSize;
                     slot.IconBox.Height = slot.CurrentSize;
                 }
@@ -1670,17 +1853,18 @@ namespace GlassDock
                 {
                     tip = string.Format("{0} ({1} pencere)", hoveredSlot.Name, hoveredSlot.OpenWindows.Count);
                 }
-                _tooltipText.Text = tip;
+                if (_tooltipText.Text != tip) _tooltipText.Text = tip;
                 _tooltipWrap.Visibility = Visibility.Visible;
                 _tooltipWrap.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
                 double tw = _tooltipWrap.DesiredSize.Width;
                 double th = _tooltipWrap.DesiredSize.Height;
 
                 Point iconTopCenter = hoveredSlot.IconBox.TranslatePoint(new Point(hoveredSlot.IconBox.ActualWidth / 2.0, 0), this);
-                Canvas.SetLeft(_tooltipWrap, iconTopCenter.X - tw / 2.0);
+                double clampedLeft = Math.Max(8, Math.Min(ActualWidth - tw - 8, iconTopCenter.X - tw / 2.0));
+                Canvas.SetLeft(_tooltipWrap, clampedLeft);
                 Canvas.SetTop(_tooltipWrap, Math.Max(4, iconTopCenter.Y - th - 7));
             }
-            else
+            else if (_tooltipWrap.Visibility == Visibility.Visible)
             {
                 _tooltipWrap.Visibility = Visibility.Collapsed;
             }
@@ -1707,6 +1891,11 @@ namespace GlassDock
                 return img;
             }
 
+            return BuildFallbackIcon(fallbackName);
+        }
+
+        private UIElement BuildFallbackIcon(string fallbackName)
+        {
             Border fb = new Border();
             fb.CornerRadius = new CornerRadius(10);
             fb.Background = new LinearGradientBrush(
@@ -1773,7 +1962,6 @@ namespace GlassDock
 
         private UIElement BuildControlCenterVectorIcon()
         {
-            // Iconic macOS Control Center dual-capsule switches icon
             Border sq = new Border();
             sq.CornerRadius = new CornerRadius(10);
             sq.Background = new LinearGradientBrush(
@@ -1787,11 +1975,9 @@ namespace GlassDock
             Viewbox vb = new Viewbox();
             StackPanel sp = new StackPanel { Width = 32, Height = 26, VerticalAlignment = VerticalAlignment.Center };
 
-            // Top toggle pill (knob on right)
             Border topPill = new Border { Height = 11, CornerRadius = new CornerRadius(5.5), Background = new SolidColorBrush(Color.FromArgb(110, 255, 255, 255)), Margin = new Thickness(0, 0, 0, 4), Padding = new Thickness(1.5) };
             topPill.Child = new Ellipse { Width = 8, Height = 8, Fill = Brushes.White, HorizontalAlignment = HorizontalAlignment.Right };
 
-            // Bottom toggle pill (knob on left)
             Border botPill = new Border { Height = 11, CornerRadius = new CornerRadius(5.5), Background = new SolidColorBrush(Color.FromArgb(170, 255, 255, 255)), Padding = new Thickness(1.5) };
             botPill.Child = new Ellipse { Width = 8, Height = 8, Fill = new SolidColorBrush(Color.FromRgb(30, 80, 220)), HorizontalAlignment = HorizontalAlignment.Left };
 

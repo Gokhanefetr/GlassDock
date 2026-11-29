@@ -17,16 +17,28 @@ namespace GlassDock
         public const int GWL_STYLE = -16;
         public const int GWL_EXSTYLE = -20;
         public const int WS_CAPTION = 0x00C00000;
+        public const int WS_THICKFRAME = 0x00040000;
         public const int WS_EX_TRANSPARENT = 0x00000020;
         public const int WS_EX_TOOLWINDOW = 0x00000080;
+        public const int WS_EX_LAYERED = 0x00080000;
         public const int WS_EX_APPWINDOW = 0x00040000;
         public const int WS_EX_NOACTIVATE = 0x08000000;
         public const int WM_CLOSE = 0x0010;
+        public const int WM_GETICON = 0x007F;
         public const int WM_HOTKEY = 0x0312;
+        public const int ICON_SMALL = 0;
+        public const int ICON_BIG = 1;
+        public const int ICON_SMALL2 = 2;
+        public const int GCLP_HICON = -14;
+        public const int GCLP_HICONSM = -34;
+        public const uint SMTO_ABORTIFHUNG = 0x0002;
+        public const int DWMWA_COLOR_NONE = unchecked((int)0xFFFFFFFE);
 
         public const uint MOD_ALT = 0x0001;
         public const uint MOD_NOREPEAT = 0x4000;
         public const uint VK_SPACE = 0x20;
+        private const byte VK_MENU = 0x12;
+        private const uint KEYEVENTF_KEYUP = 0x0002;
 
         public const int SW_HIDE = 0;
         public const int SW_SHOWNORMAL = 1;
@@ -36,6 +48,7 @@ namespace GlassDock
 
         public const uint SWP_NOSIZE = 0x0001;
         public const uint SWP_NOMOVE = 0x0002;
+        public const uint SWP_NOZORDER = 0x0004;
         public const uint SWP_NOACTIVATE = 0x0010;
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
@@ -49,15 +62,22 @@ namespace GlassDock
 
         public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
-        // AppBar constants
-        public const int ABM_NEW = 0x00000000;
-        public const int ABM_REMOVE = 0x00000001;
-        public const int ABM_QUERYPOS = 0x00000002;
-        public const int ABM_SETPOS = 0x00000003;
         public const int ABM_GETSTATE = 0x00000004;
         public const int ABM_SETSTATE = 0x0000000A;
         public const int ABS_AUTOHIDE = 0x00000001;
-        public const int ABE_TOP = 1;
+
+        public const int SPI_SETWORKAREA = 0x002F;
+        public const int SPI_GETWORKAREA = 0x0030;
+        public const int SPIF_SENDCHANGE = 0x0002;
+        public const int ASFW_ANY = -1;
+        public const uint LWA_ALPHA = 0x00000002;
+
+        private static RECT _savedWorkArea;
+        private static bool _hasSavedWorkArea;
+        private static bool _savedTaskbarExStyleKnown;
+        private static bool _taskbarWasLayered;
+        private static bool _savedTaskbarAutoHideKnown;
+        private static uint _savedTaskbarState;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT
@@ -136,6 +156,18 @@ namespace GlassDock
         public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
 
         [DllImport("user32.dll")]
+        public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+        [DllImport("user32.dll", EntryPoint = "GetClassLongPtr")]
+        public static extern IntPtr GetClassLongPtr(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
@@ -210,8 +242,23 @@ namespace GlassDock
         [DllImport("user32.dll")]
         public static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
 
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        public static extern uint RegisterWindowMessage(string lpString);
+        [DllImport("user32.dll")]
+        public static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+        [DllImport("user32.dll")]
+        public static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SystemParametersInfo(int uiAction, int uiParam, ref RECT pvParam, int fWinIni);
+
+        [DllImport("user32.dll")]
+        private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
         [DllImport("kernel32.dll")]
         public static extern IntPtr GetConsoleWindow();
@@ -224,21 +271,6 @@ namespace GlassDock
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern bool GetUserObjectInformation(IntPtr hObj, int nIndex, StringBuilder pvInfo, uint nLength, out uint lpnLengthNeeded);
-
-        public static string GetCurrentDesktopName()
-        {
-            try
-            {
-                uint needed;
-                StringBuilder sb = new StringBuilder(256);
-                if (GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()), 2, sb, 256, out needed))
-                {
-                    return sb.ToString();
-                }
-            }
-            catch { }
-            return "unknown";
-        }
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
         public static extern IntPtr SHGetFileInfo(string pszPath, uint dwFileAttributes, ref SHFILEINFO psfi, uint cbFileInfo, uint uFlags);
@@ -285,6 +317,21 @@ namespace GlassDock
             int GetIcon(int i, int flags, out IntPtr picon);
         }
 
+        public static string GetCurrentDesktopName()
+        {
+            try
+            {
+                uint needed;
+                StringBuilder sb = new StringBuilder(256);
+                if (GetUserObjectInformation(GetThreadDesktop(GetCurrentThreadId()), 2, sb, 256, out needed))
+                {
+                    return sb.ToString();
+                }
+            }
+            catch { }
+            return "unknown";
+        }
+
         public static void EnablePerMonitorDpi()
         {
             try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }
@@ -298,9 +345,9 @@ namespace GlassDock
                 DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
                 DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref cornerPreference, sizeof(int));
 
-                // Subtle luminous glass border color (0x004A4644 subtle gray-white, or none 0xFFFFFFFE)
-                int border = unchecked((int)0x00524844);
-                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref border, sizeof(int));
+                // Remove default Windows 11 1px outer frame border so our WPF glass rim is crisp and single-edged
+                int borderNone = DWMWA_COLOR_NONE;
+                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref borderNone, sizeof(int));
 
                 AccentPolicy accent = new AccentPolicy();
                 accent.AccentState = AccentState.ACCENT_ENABLE_ACRYLICBLURBEHIND;
@@ -326,45 +373,19 @@ namespace GlassDock
             catch { }
         }
 
-        public static string GetForegroundAppName(int myPid)
+        public static void SetClickThrough(IntPtr hwnd, bool clickThrough)
         {
+            if (hwnd == IntPtr.Zero) return;
             try
             {
-                IntPtr fg = GetForegroundWindow();
-                if (fg == IntPtr.Zero) return "Masaüstü";
-
-                StringBuilder cls = new StringBuilder(128);
-                GetClassName(fg, cls, cls.Capacity);
-                string c = cls.ToString();
-                if (c == "Progman" || c == "WorkerW") return "Masaüstü";
-
-                uint pid;
-                GetWindowThreadProcessId(fg, out pid);
-                if ((int)pid == myPid) return "GlassDock";
-
-                string exe = GetProcessPath((int)pid);
-                if (!string.IsNullOrEmpty(exe))
+                int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+                int desired = clickThrough ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
+                if (desired != ex)
                 {
-                    try
-                    {
-                        FileVersionInfo fvi = FileVersionInfo.GetVersionInfo(exe);
-                        if (!string.IsNullOrWhiteSpace(fvi.FileDescription) && fvi.FileDescription.Length <= 26)
-                        {
-                            return fvi.FileDescription.Trim();
-                        }
-                    }
-                    catch { }
-                    string n = Path.GetFileNameWithoutExtension(exe);
-                    if (n.Equals("explorer", StringComparison.OrdinalIgnoreCase)) return "Dosyalar";
-                    if (n.Equals("chrome", StringComparison.OrdinalIgnoreCase)) return "Google Chrome";
-                    if (n.Equals("brave", StringComparison.OrdinalIgnoreCase)) return "Brave";
-                    if (n.Equals("msedge", StringComparison.OrdinalIgnoreCase)) return "Microsoft Edge";
-                    if (n.Length > 1) return char.ToUpper(n[0]) + n.Substring(1);
-                    return n;
+                    SetWindowLong(hwnd, GWL_EXSTYLE, desired);
                 }
             }
             catch { }
-            return "Masaüstü";
         }
 
         public static string GetProcessPath(int pid)
@@ -396,47 +417,56 @@ namespace GlassDock
             return hr == 0 && cloaked != 0;
         }
 
-        public const int SPI_SETWORKAREA = 0x002F;
-        public const int SPI_GETWORKAREA = 0x0030;
-        public const int SPIF_SENDCHANGE = 0x0002;
-        public const int ASFW_ANY = -1;
-
-        private static RECT _savedWorkArea;
-        private static bool _hasSavedWorkArea;
-
-        [DllImport("user32.dll", SetLastError = true)]
-        public static extern bool SystemParametersInfo(int uiAction, int uiParam, ref RECT pvParam, int fWinIni);
-
-        [DllImport("user32.dll")]
-        public static extern bool AllowSetForegroundWindow(int dwProcessId);
-
-        [DllImport("user32.dll")]
-        public static extern bool BringWindowToTop(IntPtr hWnd);
-
-        [DllImport("user32.dll")]
-        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+        private static bool IsDesktopOrShellClass(string c)
+        {
+            return c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" ||
+                   c == "Shell_SecondaryTrayWnd" || c == "Windows.UI.Core.CoreWindow" ||
+                   c == "NotifyIconOverflowWindow" || c == "TopLevelWindowForOverflowXamlIsland";
+        }
 
         public static void SetFullWorkArea(bool full)
         {
             try
             {
+                System.Drawing.Rectangle b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
                 if (!_hasSavedWorkArea)
                 {
-                    if (SystemParametersInfo(SPI_GETWORKAREA, 0, ref _savedWorkArea, 0))
+                    RECT current = new RECT();
+                    if (SystemParametersInfo(SPI_GETWORKAREA, 0, ref current, 0))
                     {
-                        _hasSavedWorkArea = true;
+                        // Only treat as valid saved work area if it actually reserves taskbar space
+                        if (current.Bottom < b.Bottom - 4 || current.Top > b.Top + 4 || current.Left > b.Left + 4 || current.Right < b.Right - 4)
+                        {
+                            _savedWorkArea = current;
+                            _hasSavedWorkArea = true;
+                        }
                     }
                 }
 
                 if (full)
                 {
-                    System.Drawing.Rectangle b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
                     RECT fullRc = new RECT { Left = b.Left, Top = b.Top, Right = b.Right, Bottom = b.Bottom };
                     SystemParametersInfo(SPI_SETWORKAREA, 0, ref fullRc, SPIF_SENDCHANGE);
                 }
-                else if (_hasSavedWorkArea)
+                else
                 {
-                    RECT restoreRc = _savedWorkArea;
+                    RECT restoreRc;
+                    if (_hasSavedWorkArea)
+                    {
+                        restoreRc = _savedWorkArea;
+                    }
+                    else
+                    {
+                        // Safe fallback: reserve taskbar height if Explorer taskbar rect is available
+                        int tbH = 48;
+                        IntPtr tray = FindWindow("Shell_TrayWnd", null);
+                        RECT trayRc;
+                        if (tray != IntPtr.Zero && GetWindowRect(tray, out trayRc) && (trayRc.Bottom - trayRc.Top) > 20 && (trayRc.Bottom - trayRc.Top) < 120)
+                        {
+                            tbH = trayRc.Bottom - trayRc.Top;
+                        }
+                        restoreRc = new RECT { Left = b.Left, Top = b.Top, Right = b.Right, Bottom = b.Bottom - tbH };
+                    }
                     SystemParametersInfo(SPI_SETWORKAREA, 0, ref restoreRc, SPIF_SENDCHANGE);
                 }
             }
@@ -448,7 +478,7 @@ namespace GlassDock
             try
             {
                 IntPtr fg = GetForegroundWindow();
-                if (fg == IntPtr.Zero) return false;
+                if (fg == IntPtr.Zero || IsIconic(fg)) return false;
 
                 uint pid;
                 GetWindowThreadProcessId(fg, out pid);
@@ -456,38 +486,55 @@ namespace GlassDock
 
                 StringBuilder cls = new StringBuilder(128);
                 GetClassName(fg, cls, cls.Capacity);
-                string c = cls.ToString();
-                if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Windows.UI.Core.CoreWindow")
-                {
-                    return false;
-                }
+                if (IsDesktopOrShellClass(cls.ToString())) return false;
+
+                System.Windows.Forms.Screen scrObj = System.Windows.Forms.Screen.FromHandle(fg);
+                if (!scrObj.Primary) return false;
 
                 if (IsZoomed(fg)) return true;
 
                 RECT rc;
                 if (!GetWindowRect(fg, out rc)) return false;
-                System.Drawing.Rectangle scr = System.Windows.Forms.Screen.FromHandle(fg).Bounds;
-                return rc.Bottom > (scr.Bottom - dockZonePx);
+                return rc.Bottom > (scrObj.Bounds.Bottom - dockZonePx);
             }
             catch { }
             return false;
         }
 
-        public const int WS_EX_LAYERED = 0x00080000;
-        public const uint LWA_ALPHA = 0x00000002;
+        public static bool IsForegroundWindowOverlappingLeft(int myPid, int leftZonePx)
+        {
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero || IsIconic(fg)) return false;
 
-        [DllImport("user32.dll")]
-        public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+                uint pid;
+                GetWindowThreadProcessId(fg, out pid);
+                if ((int)pid == myPid) return false;
+
+                StringBuilder cls = new StringBuilder(128);
+                GetClassName(fg, cls, cls.Capacity);
+                if (IsDesktopOrShellClass(cls.ToString())) return false;
+
+                System.Windows.Forms.Screen scrObj = System.Windows.Forms.Screen.FromHandle(fg);
+                if (!scrObj.Primary) return false;
+
+                if (IsZoomed(fg)) return true;
+
+                RECT rc;
+                if (!GetWindowRect(fg, out rc)) return false;
+                return rc.Left < (scrObj.Bounds.Left + leftZonePx);
+            }
+            catch { }
+            return false;
+        }
 
         public static void EnsureWindowsTaskbarHidden()
         {
             IntPtr tray = FindWindow("Shell_TrayWnd", null);
-            if (tray != IntPtr.Zero)
+            if (tray != IntPtr.Zero && IsWindowVisible(tray))
             {
-                if (IsWindowVisible(tray))
-                {
-                    ShowWindow(tray, SW_HIDE);
-                }
+                ShowWindow(tray, SW_HIDE);
             }
             IntPtr sec = IntPtr.Zero;
             while ((sec = FindWindowEx(IntPtr.Zero, sec, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
@@ -507,7 +554,14 @@ namespace GlassDock
                 APPBARDATA abd = new APPBARDATA();
                 abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
                 abd.hWnd = tray;
-                abd.lParam = new IntPtr(visible ? 0 : ABS_AUTOHIDE);
+
+                if (!_savedTaskbarAutoHideKnown)
+                {
+                    _savedTaskbarState = SHAppBarMessage(ABM_GETSTATE, ref abd);
+                    _savedTaskbarAutoHideKnown = true;
+                }
+
+                abd.lParam = new IntPtr(visible ? (int)(_savedTaskbarState & ~ABS_AUTOHIDE) : ABS_AUTOHIDE);
                 SHAppBarMessage(ABM_SETSTATE, ref abd);
             }
             catch { }
@@ -518,6 +572,12 @@ namespace GlassDock
                 try
                 {
                     int ex = GetWindowLong(tray, GWL_EXSTYLE);
+                    if (!_savedTaskbarExStyleKnown)
+                    {
+                        _taskbarWasLayered = (ex & WS_EX_LAYERED) != 0;
+                        _savedTaskbarExStyleKnown = true;
+                    }
+
                     if (!visible)
                     {
                         SetWindowLong(tray, GWL_EXSTYLE, ex | WS_EX_LAYERED);
@@ -526,11 +586,16 @@ namespace GlassDock
                     else
                     {
                         SetLayeredWindowAttributes(tray, 0, 255, LWA_ALPHA);
+                        if (!_taskbarWasLayered)
+                        {
+                            SetWindowLong(tray, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+                        }
                     }
                 }
                 catch { }
                 ShowWindow(tray, cmd);
             }
+
             IntPtr sec = IntPtr.Zero;
             while ((sec = FindWindowEx(IntPtr.Zero, sec, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
             {
@@ -539,16 +604,9 @@ namespace GlassDock
             SetFullWorkArea(!visible);
         }
 
-        public static bool IsWindowsTaskbarVisible()
-        {
-            IntPtr tray = FindWindow("Shell_TrayWnd", null);
-            if (tray == IntPtr.Zero) return false;
-            return IsWindowVisible(tray);
-        }
-
         public static void CloseWindowGraceful(IntPtr hWnd)
         {
-            if (hWnd != IntPtr.Zero)
+            if (hWnd != IntPtr.Zero && IsWindow(hWnd))
             {
                 PostMessage(hWnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
             }
@@ -559,7 +617,7 @@ namespace GlassDock
             try
             {
                 IntPtr fg = GetForegroundWindow();
-                if (fg == IntPtr.Zero) return false;
+                if (fg == IntPtr.Zero || IsIconic(fg)) return false;
 
                 uint pid;
                 GetWindowThreadProcessId(fg, out pid);
@@ -567,23 +625,25 @@ namespace GlassDock
 
                 StringBuilder cls = new StringBuilder(128);
                 GetClassName(fg, cls, cls.Capacity);
-                string c = cls.ToString();
-                if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Windows.UI.Core.CoreWindow")
-                {
-                    return false;
-                }
+                if (IsDesktopOrShellClass(cls.ToString())) return false;
+
+                System.Windows.Forms.Screen scrObj = System.Windows.Forms.Screen.FromHandle(fg);
+                if (!scrObj.Primary) return false;
 
                 RECT rc;
                 if (!GetWindowRect(fg, out rc)) return false;
 
-                System.Drawing.Rectangle scr = System.Windows.Forms.Screen.FromHandle(fg).Bounds;
+                System.Drawing.Rectangle scr = scrObj.Bounds;
                 bool coversScreen = (rc.Left <= scr.Left && rc.Top <= scr.Top && rc.Right >= scr.Right && rc.Bottom >= scr.Bottom);
                 if (!coversScreen) return false;
 
-                // True fullscreen apps (games, YouTube fullscreen, F11) lack standard caption or are not regular zoomed windows
+                // Regular maximized windows (even custom-chrome Electron/Chrome apps) have WS_MAXIMIZE + thick/caption frame or invisible border overhang
                 int style = GetWindowLong(fg, GWL_STYLE);
                 bool hasCaption = (style & WS_CAPTION) == WS_CAPTION;
-                if (hasCaption && IsZoomed(fg))
+                bool hasThickFrame = (style & WS_THICKFRAME) != 0;
+                bool hasDwmMaximizeOverhang = (rc.Left <= scr.Left - 4 && rc.Right >= scr.Right + 4);
+
+                if (IsZoomed(fg) && (hasCaption || hasThickFrame || hasDwmMaximizeOverhang))
                 {
                     return false;
                 }
@@ -593,21 +653,33 @@ namespace GlassDock
             return false;
         }
 
+        public static void FocusWindow(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return;
+            BringWindowForegroundReliable(hWnd);
+        }
+
         public static void FocusOrToggleWindow(IntPtr hWnd)
         {
-            if (hWnd == IntPtr.Zero) return;
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return;
             IntPtr fg = GetForegroundWindow();
             if (fg == hWnd && !IsIconic(hWnd))
             {
                 ShowWindow(hWnd, SW_MINIMIZE);
                 return;
             }
+            BringWindowForegroundReliable(hWnd);
+        }
 
+        private static void BringWindowForegroundReliable(IntPtr hWnd)
+        {
+            IntPtr fg = GetForegroundWindow();
             uint fgThread = 0;
             uint dummyPid;
             if (fg != IntPtr.Zero) fgThread = GetWindowThreadProcessId(fg, out dummyPid);
             uint curThread = GetCurrentThreadId();
             bool attached = false;
+
             try
             {
                 AllowSetForegroundWindow(ASFW_ANY);
@@ -615,10 +687,21 @@ namespace GlassDock
                 {
                     attached = AttachThreadInput(curThread, fgThread, true);
                 }
+
                 if (IsIconic(hWnd)) ShowWindow(hWnd, SW_RESTORE);
                 else ShowWindow(hWnd, SW_SHOW);
+
                 BringWindowToTop(hWnd);
                 SetForegroundWindow(hWnd);
+
+                // Fallback when Windows foreground lock rejects activation (e.g., from WS_EX_NOACTIVATE dock)
+                if (GetForegroundWindow() != hWnd)
+                {
+                    keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);
+                    keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+                    BringWindowToTop(hWnd);
+                    SetForegroundWindow(hWnd);
+                }
             }
             finally
             {
@@ -667,10 +750,10 @@ namespace GlassDock
 
         private static ImageSource GetIconFromSystemImageList(int iconIndex, int shilSize)
         {
+            IImageList iml = null;
             try
             {
                 Guid iid = new Guid("46EB5926-582E-4017-9FDF-E8998DAA0950");
-                IImageList iml;
                 int hr = SHGetImageList(shilSize, ref iid, out iml);
                 if (hr == 0 && iml != null)
                 {
@@ -714,6 +797,10 @@ namespace GlassDock
                 }
             }
             catch { }
+            finally
+            {
+                if (iml != null) try { Marshal.ReleaseComObject(iml); } catch { }
+            }
             return null;
         }
 
@@ -728,6 +815,67 @@ namespace GlassDock
                 }
             }
             return true;
+        }
+
+        private static string GetRealUwpExePath(IntPtr hostHwnd, uint hostPid)
+        {
+            string foundPath = null;
+            try
+            {
+                EnumChildWindows(hostHwnd, delegate(IntPtr child, IntPtr lp)
+                {
+                    uint childPid;
+                    GetWindowThreadProcessId(child, out childPid);
+                    if (childPid != 0 && childPid != hostPid)
+                    {
+                        string p = GetProcessPath((int)childPid);
+                        if (!string.IsNullOrEmpty(p))
+                        {
+                            foundPath = p;
+                            return false;
+                        }
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return foundPath;
+        }
+
+        public static ImageSource ExtractWindowIcon(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero || !IsWindow(hWnd)) return null;
+            try
+            {
+                IntPtr hIcon = IntPtr.Zero;
+                IntPtr res;
+                SendMessageTimeout(hWnd, WM_GETICON, new IntPtr(ICON_BIG), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out res);
+                hIcon = res;
+                if (hIcon == IntPtr.Zero)
+                {
+                    SendMessageTimeout(hWnd, WM_GETICON, new IntPtr(ICON_SMALL2), IntPtr.Zero, SMTO_ABORTIFHUNG, 60, out res);
+                    hIcon = res;
+                }
+                if (hIcon == IntPtr.Zero)
+                {
+                    hIcon = GetClassLongPtr(hWnd, GCLP_HICON);
+                }
+                if (hIcon == IntPtr.Zero)
+                {
+                    hIcon = GetClassLongPtr(hWnd, GCLP_HICONSM);
+                }
+                if (hIcon != IntPtr.Zero)
+                {
+                    ImageSource src = Imaging.CreateBitmapSourceFromHIcon(
+                        hIcon,
+                        Int32Rect.Empty,
+                        BitmapSizeOptions.FromEmptyOptions());
+                    src.Freeze();
+                    return src;
+                }
+            }
+            catch { }
+            return null;
         }
 
         public static List<RunningWindowInfo> GetOpenAppWindows(int currentPid)
@@ -749,12 +897,7 @@ namespace GlassDock
 
                 StringBuilder cls = new StringBuilder(128);
                 GetClassName(hWnd, cls, cls.Capacity);
-                string clsName = cls.ToString();
-                if (clsName == "Progman" || clsName == "WorkerW" || clsName == "Shell_TrayWnd" ||
-                    clsName == "Windows.UI.Core.CoreWindow")
-                {
-                    return true;
-                }
+                if (IsDesktopOrShellClass(cls.ToString())) return true;
 
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
@@ -771,9 +914,21 @@ namespace GlassDock
                 string procName = Path.GetFileNameWithoutExtension(exePath).ToLowerInvariant();
                 if (procName == "textinputhost" || procName == "shellexperiencehost" ||
                     procName == "searchhost" || procName == "startmenuexperiencehost" ||
-                    procName == "lockapp" || procName == "nvidia overlay")
+                    procName == "lockapp" || procName == "nvidia overlay" ||
+                    procName == "screenclippinghost" || procName == "systemsettingsbroker")
                 {
                     return true;
+                }
+
+                bool isUwp = string.Equals(procName, "applicationframehost", StringComparison.OrdinalIgnoreCase);
+                string realExe = exePath;
+                if (isUwp)
+                {
+                    string childExe = GetRealUwpExePath(hWnd, pid);
+                    if (!string.IsNullOrEmpty(childExe))
+                    {
+                        realExe = childExe;
+                    }
                 }
 
                 list.Add(new RunningWindowInfo
@@ -781,8 +936,9 @@ namespace GlassDock
                     Handle = hWnd,
                     ProcessId = (int)pid,
                     Title = titleStr,
-                    ExePath = exePath,
-                    ProcessName = procName
+                    ExePath = realExe,
+                    ProcessName = procName,
+                    IsUwp = isUwp
                 });
                 return true;
             }, IntPtr.Zero);
@@ -797,5 +953,6 @@ namespace GlassDock
         public string Title { get; set; }
         public string ExePath { get; set; }
         public string ProcessName { get; set; }
+        public bool IsUwp { get; set; }
     }
 }

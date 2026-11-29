@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -29,6 +31,8 @@ namespace GlassDock
 
     public class LaunchpadWindow : Window
     {
+        private Border _mainCard;
+        private TranslateTransform _showTransform;
         private TextBox _searchBox;
         private TextBlock _placeholder;
         private Border _calcBanner;
@@ -41,14 +45,19 @@ namespace GlassDock
         private List<InstalledAppInfo> _filteredApps;
         private List<SpotlightActionItem> _quickActions;
         private List<SpotlightActionItem> _filteredActions;
+        private List<Border> _renderedTiles;
+        private int _selectedIndex;
         private DispatcherTimer _clockTimer;
         private bool _appsLoaded;
+        private bool _appsLoading;
         private string _activeCategory;
         private Dictionary<string, Border> _catPills;
 
         public Action<InstalledAppInfo> OnPinRequested;
         public Action<string> OnPinFolderRequested;
         public Action OnOpenControlCenter;
+        public Action OnOpenSettings;
+        public Action OnNextWallpaper;
         public Action OnOpenStandBy;
         public Action OnToggleDesktopIcons;
         public Action OnToggleStageManager;
@@ -78,47 +87,79 @@ namespace GlassDock
             _filteredApps = new List<InstalledAppInfo>();
             _quickActions = new List<SpotlightActionItem>();
             _filteredActions = new List<SpotlightActionItem>();
+            _renderedTiles = new List<Border>();
+            _selectedIndex = 0;
             _catPills = new Dictionary<string, Border>();
             _activeCategory = "Tümü";
             _appsLoaded = false;
+            _appsLoading = false;
 
             InitQuickActions();
             BuildUI();
 
             SourceInitialized += OnSourceInitialized;
+            Closing += delegate { if (_clockTimer != null) _clockTimer.Stop(); };
 
-            Deactivated += delegate(object s, EventArgs e)
+            Deactivated += delegate
             {
-                if (IsVisible) Hide();
+                if (IsVisible) HideLauncher();
             };
 
-            KeyDown += delegate(object s, KeyEventArgs e)
+            PreviewKeyDown += delegate(object s, KeyEventArgs e)
             {
                 if (e.Key == Key.Escape)
                 {
-                    Hide();
+                    e.Handled = true;
+                    HideLauncher();
+                    return;
                 }
-                else if (e.Key == Key.Enter)
+                int total = _renderedTiles.Count;
+                if (total > 0 && (e.Key == Key.Right || e.Key == Key.Left || e.Key == Key.Down || e.Key == Key.Up))
                 {
+                    int cols = Math.Max(1, (int)Math.Floor((Width - 40.0) / 136.0));
+                    int next = _selectedIndex;
+                    if (e.Key == Key.Right) next = Math.Min(total - 1, _selectedIndex + 1);
+                    else if (e.Key == Key.Left) next = Math.Max(0, _selectedIndex - 1);
+                    else if (e.Key == Key.Down) next = Math.Min(total - 1, _selectedIndex + cols);
+                    else if (e.Key == Key.Up) next = Math.Max(0, _selectedIndex - cols);
+                    if (next != _selectedIndex)
+                    {
+                        _selectedIndex = next;
+                        UpdateSelectedTileHighlight();
+                        e.Handled = true;
+                    }
+                    return;
+                }
+                if (e.Key == Key.Enter)
+                {
+                    e.Handled = true;
                     if (!string.IsNullOrEmpty(_lastCalcValue))
                     {
                         try { Clipboard.SetText(_lastCalcValue); } catch { }
-                        Hide();
+                        HideLauncher();
                     }
-                    else if (_filteredActions != null && _filteredActions.Count > 0 && (!string.IsNullOrWhiteSpace(_searchBox.Text) || _activeCategory == "Klasörler" || _activeCategory == "Komutlar"))
+                    else if (total > 0)
                     {
-                        SpotlightActionItem act = _filteredActions[0];
-                        Hide();
-                        if (act.Run != null) act.Run();
-                    }
-                    else if (_filteredApps != null && _filteredApps.Count > 0)
-                    {
-                        LaunchApp(_filteredApps[0]);
+                        int idx = Math.Max(0, Math.Min(total - 1, _selectedIndex));
+                        if (idx < _filteredActions.Count)
+                        {
+                            SpotlightActionItem act = _filteredActions[idx];
+                            HideLauncher();
+                            if (act.Run != null) act.Run();
+                        }
+                        else
+                        {
+                            int appIdx = idx - _filteredActions.Count;
+                            if (appIdx >= 0 && appIdx < _filteredApps.Count)
+                            {
+                                LaunchApp(_filteredApps[appIdx]);
+                            }
+                        }
                     }
                     else if (!string.IsNullOrWhiteSpace(_searchBox.Text))
                     {
                         string q = Uri.EscapeDataString(_searchBox.Text.Trim());
-                        Hide();
+                        HideLauncher();
                         AppCatalog.LaunchItem("https://www.google.com/search?q=" + q, null);
                     }
                 }
@@ -126,9 +167,13 @@ namespace GlassDock
 
             _clockTimer = new DispatcherTimer();
             _clockTimer.Interval = TimeSpan.FromSeconds(1);
-            _clockTimer.Tick += delegate { UpdateClock(); };
-            _clockTimer.Start();
-            UpdateClock();
+            _clockTimer.Tick += delegate { if (IsVisible) UpdateClock(); };
+        }
+
+        private void HideLauncher()
+        {
+            if (_clockTimer != null) _clockTimer.Stop();
+            Hide();
         }
 
         private void OnSourceInitialized(object sender, EventArgs e)
@@ -137,20 +182,21 @@ namespace GlassDock
             int exStyle = NativeMethods.GetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE);
             NativeMethods.SetWindowLong(hwnd, NativeMethods.GWL_EXSTYLE, exStyle | NativeMethods.WS_EX_TOOLWINDOW);
 
-            // Real Windows 11 Hardware Rounded Acrylic Glass!
             NativeMethods.EnableAcrylicGlass(hwnd, 0xCC1E1612, NativeMethods.DWMWCP_ROUND);
         }
 
         private void BuildUI()
         {
-            Border mainCard = new Border();
-            mainCard.Background = new LinearGradientBrush(
+            _showTransform = new TranslateTransform(0, 0);
+            _mainCard = new Border();
+            _mainCard.RenderTransform = _showTransform;
+            _mainCard.Background = new LinearGradientBrush(
                 Color.FromArgb(65, 28, 32, 46),
                 Color.FromArgb(95, 12, 14, 22),
                 new Point(0, 0),
                 new Point(0, 1));
-            mainCard.BorderThickness = new Thickness(1);
-            mainCard.BorderBrush = new LinearGradientBrush(
+            _mainCard.BorderThickness = new Thickness(1);
+            _mainCard.BorderBrush = new LinearGradientBrush(
                 Color.FromArgb(95, 255, 255, 255),
                 Color.FromArgb(26, 255, 255, 255),
                 new Point(0, 0),
@@ -176,6 +222,7 @@ namespace GlassDock
             Grid searchGrid = new Grid();
             searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
             TextBlock magIcon = new TextBlock();
@@ -221,12 +268,30 @@ namespace GlassDock
             _countText.FontSize = 11.5;
             _countText.Foreground = new SolidColorBrush(Color.FromArgb(135, 255, 255, 255));
             _countText.VerticalAlignment = VerticalAlignment.Center;
-            _countText.Margin = new Thickness(8, 0, 0, 0);
+            _countText.Margin = new Thickness(8, 0, 6, 0);
             Grid.SetColumn(_countText, 2);
+
+            Border refreshBtn = new Border();
+            refreshBtn.Width = 26;
+            refreshBtn.Height = 26;
+            refreshBtn.CornerRadius = new CornerRadius(13);
+            refreshBtn.Background = Brushes.Transparent;
+            refreshBtn.Cursor = Cursors.Hand;
+            refreshBtn.ToolTip = "Uygulama Listesini Yenile";
+            refreshBtn.Child = new TextBlock { Text = "\uE72C", FontFamily = new FontFamily("Segoe MDL2 Assets"), FontSize = 12, Foreground = new SolidColorBrush(Color.FromArgb(190, 255, 255, 255)), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            refreshBtn.MouseEnter += delegate { refreshBtn.Background = new SolidColorBrush(Color.FromArgb(40, 255, 255, 255)); };
+            refreshBtn.MouseLeave += delegate { refreshBtn.Background = Brushes.Transparent; };
+            refreshBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+            {
+                e.Handled = true;
+                RefreshAppsAsync();
+            };
+            Grid.SetColumn(refreshBtn, 3);
 
             searchGrid.Children.Add(magIcon);
             searchGrid.Children.Add(inputHolder);
             searchGrid.Children.Add(_countText);
+            searchGrid.Children.Add(refreshBtn);
             searchBorder.Child = searchGrid;
             topArea.Children.Add(searchBorder);
 
@@ -260,7 +325,7 @@ namespace GlassDock
                 if (!string.IsNullOrEmpty(_lastCalcValue))
                 {
                     try { Clipboard.SetText(_lastCalcValue); } catch { }
-                    Hide();
+                    HideLauncher();
                 }
             };
 
@@ -306,8 +371,10 @@ namespace GlassDock
                 Color.FromRgb(94, 92, 230),
                 new Point(0, 0), new Point(1, 1));
             avatar.Margin = new Thickness(0, 0, 10, 0);
+
+            string user = string.IsNullOrEmpty(Environment.UserName) ? "U" : Environment.UserName;
             TextBlock avatarInitial = new TextBlock();
-            avatarInitial.Text = Environment.UserName.Substring(0, 1).ToUpperInvariant();
+            avatarInitial.Text = user.Substring(0, 1).ToUpperInvariant();
             avatarInitial.FontFamily = new FontFamily("Segoe UI Semibold");
             avatarInitial.FontSize = 13;
             avatarInitial.Foreground = Brushes.White;
@@ -317,7 +384,7 @@ namespace GlassDock
 
             StackPanel userTexts = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             TextBlock userName = new TextBlock();
-            userName.Text = Environment.UserName;
+            userName.Text = user;
             userName.FontFamily = new FontFamily("Segoe UI Semibold");
             userName.FontSize = 13;
             userName.Foreground = Brushes.White;
@@ -334,16 +401,17 @@ namespace GlassDock
             Grid.SetColumn(leftInfo, 0);
 
             StackPanel powerBar = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            powerBar.Children.Add(CreateFooterButton("\uE8B7", "Dosyalar", delegate { Hide(); AppCatalog.LaunchItem("explorer.exe", null); }));
-            powerBar.Children.Add(CreateFooterButton("\uE713", "Ayarlar", delegate { Hide(); AppCatalog.LaunchItem("ms-settings:", null); }));
-            powerBar.Children.Add(CreateFooterButton("\uE72E", "Kilitle", delegate { Hide(); NativeMethods.LockWorkStation(); }));
+            powerBar.Children.Add(CreateFooterButton("\uE8B7", "Dosyalar", delegate { HideLauncher(); AppCatalog.LaunchItem("explorer.exe", null); }));
+            powerBar.Children.Add(CreateFooterButton("\uE713", "Ayarlar", delegate { HideLauncher(); AppCatalog.LaunchItem("ms-settings:", null); }));
+            powerBar.Children.Add(CreateFooterButton("\uE72E", "Kilitle", delegate { HideLauncher(); NativeMethods.LockWorkStation(); }));
             powerBar.Children.Add(CreateFooterButton("\uE708", "Uyku", delegate
             {
-                Hide();
+                HideLauncher();
                 System.Windows.Forms.Application.SetSuspendState(System.Windows.Forms.PowerState.Suspend, false, false);
             }));
             powerBar.Children.Add(CreateFooterButton("\uE777", "Yeniden Başlat", delegate
             {
+                HideLauncher();
                 if (MessageBox.Show("Bilgisayarı yeniden başlatmak istiyor musunuz?", "GlassDock", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
                 {
                     Process.Start("shutdown", "/r /t 0");
@@ -351,6 +419,7 @@ namespace GlassDock
             }));
             powerBar.Children.Add(CreateFooterButton("\uE7E8", "Kapat", delegate
             {
+                HideLauncher();
                 if (MessageBox.Show("Bilgisayarı kapatmak istiyor musunuz?", "GlassDock", MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
                 {
                     Process.Start("shutdown", "/s /t 0");
@@ -365,8 +434,8 @@ namespace GlassDock
             Grid.SetRow(footer, 3);
             layout.Children.Add(footer);
 
-            mainCard.Child = layout;
-            Content = mainCard;
+            _mainCard.Child = layout;
+            Content = _mainCard;
         }
 
         private Border CreateCategoryPill(string catName)
@@ -421,16 +490,19 @@ namespace GlassDock
 
             try
             {
-                DataTable dt = new DataTable();
-                object val = dt.Compute(expr, "");
-                if (val != null && val != DBNull.Value)
+                using (DataTable dt = new DataTable())
                 {
-                    double num = Convert.ToDouble(val);
-                    if (!double.IsNaN(num) && !double.IsInfinity(num))
+                    dt.Locale = CultureInfo.InvariantCulture;
+                    object val = dt.Compute(expr, "");
+                    if (val != null && val != DBNull.Value)
                     {
-                        _lastCalcValue = num.ToString("0.######");
-                        _calcResultText.Text = string.Format("Hesaplama:  {0}  =  {1}   (Enter veya tıkla → kopyala)", expr, _lastCalcValue);
-                        _calcBanner.Visibility = Visibility.Visible;
+                        double num = Convert.ToDouble(val, CultureInfo.InvariantCulture);
+                        if (!double.IsNaN(num) && !double.IsInfinity(num))
+                        {
+                            _lastCalcValue = num.ToString("0.######", CultureInfo.CurrentCulture);
+                            _calcResultText.Text = string.Format("Hesaplama:  {0}  =  {1}   (Enter veya tıkla → kopyala)", expr, _lastCalcValue);
+                            _calcBanner.Visibility = Visibility.Visible;
+                        }
                     }
                 }
             }
@@ -483,37 +555,66 @@ namespace GlassDock
             }
         }
 
+        private void RefreshAppsAsync()
+        {
+            if (_appsLoading) return;
+            _appsLoading = true;
+            _appsLoaded = false;
+            RenderApps(_searchBox != null ? _searchBox.Text : "");
+
+            Thread t = new Thread(new ThreadStart(delegate
+            {
+                List<InstalledAppInfo> scanned = new List<InstalledAppInfo>();
+                try
+                {
+                    scanned = AppCatalog.ScanStartMenuShortcuts(true);
+                }
+                catch { }
+
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _allApps = scanned;
+                    _appsLoaded = true;
+                    _appsLoading = false;
+                    RenderApps(_searchBox != null ? _searchBox.Text : "");
+                }));
+            }));
+            t.IsBackground = true;
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+        }
+
         public void ShowAboveDock(double dockTopY)
         {
-            if (!_appsLoaded)
+            if (!_appsLoaded && !_appsLoading)
             {
-                _allApps = AppCatalog.ScanStartMenuShortcuts(true);
-                _appsLoaded = true;
+                RefreshAppsAsync();
             }
 
             _activeCategory = "Tümü";
             UpdateCategoryPillStyles();
             _searchBox.Text = "";
             RenderApps("");
+            UpdateClock();
+            _clockTimer.Start();
 
             double screenW = SystemParameters.PrimaryScreenWidth;
+            double screenH = SystemParameters.PrimaryScreenHeight;
+            Width = Math.Min(720, screenW - 32);
+            Height = Math.Min(540, Math.Max(340, screenH - 110));
             Left = (screenW - Width) / 2.0;
-            Top = Math.Max(42, dockTopY - Height - 6);
+            Top = Math.Max(20, dockTopY - Height - 8);
 
             WindowState = WindowState.Normal;
-            Opacity = 0;
+            _mainCard.Opacity = 0;
+            _showTransform.Y = 10;
             Show();
             Activate();
             _searchBox.Focus();
 
-            DoubleAnimation fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(160));
-            fade.EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut };
-            BeginAnimation(OpacityProperty, fade);
-        }
-
-        public void RefreshApps()
-        {
-            _appsLoaded = false;
+            CubicEase ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            _mainCard.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(150)) { EasingFunction = ease });
+            _showTransform.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(10, 0, TimeSpan.FromMilliseconds(150)) { EasingFunction = ease });
         }
 
         private bool MatchesCategory(InstalledAppInfo app)
@@ -522,19 +623,21 @@ namespace GlassDock
             string n = app.Name.ToLowerInvariant();
             if (_activeCategory == "Tarayıcı")
             {
-                return n.Contains("chrome") || n.Contains("brave") || n.Contains("edge") || n.Contains("firefox") || n.Contains("opera");
+                return n.Contains("chrome") || n.Contains("brave") || n.Contains("edge") || n.Contains("firefox") || n.Contains("opera") || n.Contains("vivaldi");
             }
             if (_activeCategory == "Geliştirme")
             {
                 return n.Contains("code") || n.Contains("cursor") || n.Contains("antigravity") || n.Contains("python") ||
                        n.Contains("git") || n.Contains("android") || n.Contains("powershell") || n.Contains("terminal") ||
-                       n.Contains("command") || n.Contains("copilot") || n.Contains("gemini") || n.Contains("studio") || n.Contains("idle");
+                       n.Contains("command") || n.Contains("copilot") || n.Contains("gemini") || n.Contains("studio") ||
+                       n.Contains("idle") || n.Contains("docker") || n.Contains("node") || n.Contains("jetbrains");
             }
             if (_activeCategory == "Sistem")
             {
-                return n.Contains("control") || n.Contains("disk") || n.Contains("explorer") || n.Contains("management") ||
-                       n.Contains("run") || n.Contains("task") || n.Contains("remote") || n.Contains("registry") ||
-                       n.Contains("character") || n.Contains("administrative") || n.Contains("winrar") || n.Contains("7-zip");
+                return n.Contains("control") || n.Contains("denetim") || n.Contains("disk") || n.Contains("explorer") ||
+                       n.Contains("management") || n.Contains("run") || n.Contains("task") || n.Contains("görev") ||
+                       n.Contains("remote") || n.Contains("registry") || n.Contains("character") ||
+                       n.Contains("administrative") || n.Contains("winrar") || n.Contains("7-zip") || n.Contains("ayar");
             }
             return true;
         }
@@ -549,13 +652,26 @@ namespace GlassDock
             AddFolderAction("Masaüstü", "masaustu masaüstü desktop", Environment.GetFolderPath(Environment.SpecialFolder.Desktop), Color.FromRgb(94, 92, 230));
             AddFolderAction("Belgeler", "belgeler documents", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), Color.FromRgb(48, 209, 88));
             AddFolderAction("Resimler", "resimler pictures fotograflar", Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), Color.FromRgb(255, 159, 10));
-            AddFolderAction("C:\\ Diski", "c diski sistem", "C:\\", Color.FromRgb(100, 210, 255));
-            if (Directory.Exists("F:\\"))
+
+            try
             {
-                AddFolderAction("F:\\ Diski", "f diski gokhan", "F:\\", Color.FromRgb(191, 90, 242));
+                Color[] driveColors = new Color[] { Color.FromRgb(100, 210, 255), Color.FromRgb(191, 90, 242), Color.FromRgb(48, 209, 88), Color.FromRgb(255, 159, 10) };
+                int idx = 0;
+                foreach (DriveInfo d in DriveInfo.GetDrives())
+                {
+                    if (d.DriveType == DriveType.Fixed && d.IsReady)
+                    {
+                        string letter = d.Name.Substring(0, 1).ToLowerInvariant();
+                        AddFolderAction(d.Name + " Diski", letter + " diski disk surucu", d.Name, driveColors[idx % driveColors.Length]);
+                        idx++;
+                    }
+                }
             }
+            catch { }
 
             // Quick Commands
+            _quickActions.Add(new SpotlightActionItem { Name = "Tema & Duvar Kağıdı", Keywords = "tema duvar kagidi kağıdı wallpaper galeri gorunum ayar", Glyph = "\uE790", Accent = Color.FromRgb(10, 132, 255), Category = "Komutlar", Run = delegate { if (OnOpenSettings != null) OnOpenSettings(); } });
+            _quickActions.Add(new SpotlightActionItem { Name = "Sonraki Duvar Kağıdı", Keywords = "sonraki duvar kagidi wallpaper degistir foto", Glyph = "\uEB9F", Accent = Color.FromRgb(255, 159, 10), Category = "Komutlar", Run = delegate { if (OnNextWallpaper != null) OnNextWallpaper(); } });
             _quickActions.Add(new SpotlightActionItem { Name = "Ekran Görüntüsü", Keywords = "ekran goruntusu ss snip yakala", Glyph = "\uE722", Accent = Color.FromRgb(191, 90, 242), Category = "Komutlar", Run = delegate { AppCatalog.LaunchItem("ms-screenclip:", null); } });
             _quickActions.Add(new SpotlightActionItem { Name = "Çöp Boşalt", Keywords = "cop bosalt çöp temizle recycle", Glyph = "\uE74D", Accent = Color.FromRgb(255, 69, 58), Category = "Komutlar", Run = delegate { NativeMethods.SHEmptyRecycleBin(IntPtr.Zero, null, 0); } });
             _quickActions.Add(new SpotlightActionItem { Name = "Kontrol Merkezi", Keywords = "kontrol merkezi ses wifi bluetooth cpu ram", Glyph = "\uE9E9", Accent = Color.FromRgb(10, 132, 255), Category = "Komutlar", Run = delegate { if (OnOpenControlCenter != null) OnOpenControlCenter(); } });
@@ -590,11 +706,13 @@ namespace GlassDock
         private void RenderApps(string filter)
         {
             _appGrid.Children.Clear();
+            _renderedTiles.Clear();
+            _selectedIndex = 0;
             string q = (filter ?? "").Trim().ToLowerInvariant();
+            bool hasQuery = !string.IsNullOrEmpty(q);
 
-            // Match quick commands & folders when searching OR when Klasörler/Komutlar tab is active
             _filteredActions = new List<SpotlightActionItem>();
-            if (!string.IsNullOrEmpty(q))
+            if (hasQuery)
             {
                 _filteredActions = _quickActions.Where(delegate(SpotlightActionItem a)
                 {
@@ -606,7 +724,8 @@ namespace GlassDock
                 _filteredActions = _quickActions.Where(delegate(SpotlightActionItem a) { return a.Category == _activeCategory; }).ToList();
             }
 
-            if (_activeCategory == "Klasörler" || _activeCategory == "Komutlar")
+            // When typing a query, search across ALL apps regardless of selected category tab!
+            if (!hasQuery && (_activeCategory == "Klasörler" || _activeCategory == "Komutlar"))
             {
                 _filteredApps = new List<InstalledAppInfo>();
             }
@@ -614,15 +733,27 @@ namespace GlassDock
             {
                 _filteredApps = _allApps.Where(delegate(InstalledAppInfo a)
                 {
-                    if (!string.IsNullOrEmpty(q)) return a.Name.ToLowerInvariant().Contains(q);
+                    if (hasQuery) return a.Name.ToLowerInvariant().Contains(q);
                     return MatchesCategory(a);
                 }).ToList();
             }
 
             int totalCount = _filteredActions.Count + _filteredApps.Count;
-            _countText.Text = string.Format("{0} sonuç", totalCount);
+            _countText.Text = _appsLoading ? "Taranıyor..." : string.Format("{0} sonuç", totalCount);
 
-            if (totalCount == 0 && !string.IsNullOrEmpty(q))
+            if (_appsLoading && totalCount == 0)
+            {
+                TextBlock loading = new TextBlock();
+                loading.Text = "Yüklü uygulamalar taranıyor...";
+                loading.FontFamily = new FontFamily("Segoe UI");
+                loading.FontSize = 13.5;
+                loading.Foreground = new SolidColorBrush(Color.FromArgb(170, 255, 255, 255));
+                loading.Margin = new Thickness(14, 24, 14, 14);
+                _appGrid.Children.Add(loading);
+                return;
+            }
+
+            if (totalCount == 0 && hasQuery)
             {
                 TextBlock hint = new TextBlock();
                 hint.Text = string.Format("\"{0}\" için sonuç bulunamadı — Google'da aramak için Enter'a basın.", filter.Trim());
@@ -636,22 +767,50 @@ namespace GlassDock
 
             foreach (SpotlightActionItem act in _filteredActions)
             {
-                _appGrid.Children.Add(CreateActionTile(act));
+                Border tile = CreateActionTile(act, false);
+                _renderedTiles.Add(tile);
+                _appGrid.Children.Add(tile);
             }
             foreach (InstalledAppInfo app in _filteredApps)
             {
-                _appGrid.Children.Add(CreateAppTile(app));
+                Border tile = CreateAppTile(app, false);
+                _renderedTiles.Add(tile);
+                _appGrid.Children.Add(tile);
+            }
+
+            if (_renderedTiles.Count > 0 && (hasQuery || _activeCategory != "Tümü"))
+            {
+                UpdateSelectedTileHighlight();
             }
         }
 
-        private Border CreateActionTile(SpotlightActionItem act)
+        private void UpdateSelectedTileHighlight()
         {
+            for (int i = 0; i < _renderedTiles.Count; i++)
+            {
+                Border b = _renderedTiles[i];
+                bool sel = (i == _selectedIndex && string.IsNullOrEmpty(_lastCalcValue));
+                b.Background = sel ? new SolidColorBrush(Color.FromArgb(56, 10, 132, 255)) : Brushes.Transparent;
+                b.BorderBrush = sel ? new SolidColorBrush(Color.FromArgb(165, 100, 185, 255)) : Brushes.Transparent;
+                if (sel)
+                {
+                    try { b.BringIntoView(); } catch { }
+                }
+            }
+        }
+
+        private Border CreateActionTile(SpotlightActionItem act, bool highlightDefault)
+        {
+            SolidColorBrush defaultBg = highlightDefault ? new SolidColorBrush(Color.FromArgb(46, 10, 132, 255)) : Brushes.Transparent;
+
             Border tile = new Border();
             tile.Width = 128;
             tile.Height = 104;
             tile.Margin = new Thickness(4);
             tile.CornerRadius = new CornerRadius(16);
-            tile.Background = Brushes.Transparent;
+            tile.Background = defaultBg;
+            tile.BorderBrush = highlightDefault ? new SolidColorBrush(Color.FromArgb(130, 10, 132, 255)) : Brushes.Transparent;
+            tile.BorderThickness = new Thickness(1);
             tile.Cursor = Cursors.Hand;
             tile.Padding = new Thickness(6, 10, 6, 8);
 
@@ -677,11 +836,11 @@ namespace GlassDock
             tile.Child = sp;
 
             tile.MouseEnter += delegate { tile.Background = new SolidColorBrush(Color.FromArgb(42, 255, 255, 255)); };
-            tile.MouseLeave += delegate { tile.Background = Brushes.Transparent; };
+            tile.MouseLeave += delegate { UpdateSelectedTileHighlight(); };
             tile.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
-                Hide();
+                HideLauncher();
                 if (act.Run != null) act.Run();
             };
 
@@ -696,14 +855,18 @@ namespace GlassDock
             return tile;
         }
 
-        private Border CreateAppTile(InstalledAppInfo app)
+        private Border CreateAppTile(InstalledAppInfo app, bool highlightDefault)
         {
+            SolidColorBrush defaultBg = highlightDefault ? new SolidColorBrush(Color.FromArgb(46, 10, 132, 255)) : Brushes.Transparent;
+
             Border tile = new Border();
             tile.Width = 128;
             tile.Height = 104;
             tile.Margin = new Thickness(4);
             tile.CornerRadius = new CornerRadius(16);
-            tile.Background = Brushes.Transparent;
+            tile.Background = defaultBg;
+            tile.BorderBrush = highlightDefault ? new SolidColorBrush(Color.FromArgb(130, 10, 132, 255)) : Brushes.Transparent;
+            tile.BorderThickness = new Thickness(1);
             tile.Cursor = Cursors.Hand;
             tile.Padding = new Thickness(6, 10, 6, 8);
 
@@ -711,12 +874,22 @@ namespace GlassDock
             sp.HorizontalAlignment = HorizontalAlignment.Center;
             sp.VerticalAlignment = VerticalAlignment.Center;
 
-            Image img = new Image();
-            img.Width = 48;
-            img.Height = 48;
-            img.Source = app.Icon;
-            RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
-            img.Margin = new Thickness(0, 0, 0, 8);
+            if (app.Icon != null)
+            {
+                Image img = new Image();
+                img.Width = 48;
+                img.Height = 48;
+                img.Source = app.Icon;
+                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                img.Margin = new Thickness(0, 0, 0, 8);
+                sp.Children.Add(img);
+            }
+            else
+            {
+                Border fb = new Border { Width = 48, Height = 48, CornerRadius = new CornerRadius(12), Background = new SolidColorBrush(Color.FromRgb(64, 156, 255)), Margin = new Thickness(0, 0, 0, 8) };
+                fb.Child = new TextBlock { Text = string.IsNullOrEmpty(app.Name) ? "?" : app.Name.Substring(0, 1).ToUpperInvariant(), FontFamily = new FontFamily("Segoe UI Semibold"), FontSize = 18, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                sp.Children.Add(fb);
+            }
 
             TextBlock lbl = new TextBlock();
             lbl.Text = app.Name;
@@ -729,18 +902,11 @@ namespace GlassDock
             lbl.MaxHeight = 32;
             lbl.Width = 112;
 
-            sp.Children.Add(img);
             sp.Children.Add(lbl);
             tile.Child = sp;
 
-            tile.MouseEnter += delegate
-            {
-                tile.Background = new SolidColorBrush(Color.FromArgb(38, 255, 255, 255));
-            };
-            tile.MouseLeave += delegate
-            {
-                tile.Background = Brushes.Transparent;
-            };
+            tile.MouseEnter += delegate { tile.Background = new SolidColorBrush(Color.FromArgb(38, 255, 255, 255)); };
+            tile.MouseLeave += delegate { UpdateSelectedTileHighlight(); };
             tile.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
@@ -764,7 +930,7 @@ namespace GlassDock
 
         private void LaunchApp(InstalledAppInfo app)
         {
-            Hide();
+            HideLauncher();
             AppCatalog.LaunchItem(app.ShortcutPath, null);
         }
     }
